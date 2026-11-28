@@ -396,7 +396,10 @@ impl Config {
             experimental: Some(serde_json::json!({
                 "videTrace": {
                     "schemaVersion": crate::lsp_ext::trace::TRACE_VERSION,
-                    "orderedProjectSources": true
+                    "orderedProjectSources": true,
+                    "macroExpansions": true,
+                    "inactiveBranches": true,
+                    "constraintTokens": true
                 }
             })),
         }

@@ -5,6 +5,56 @@ pub(crate) const TRACE_VERSION: u32 = 1;
 
 pub(crate) enum TraceDrivers {}
 pub(crate) enum TraceLoads {}
+pub(crate) enum MacroExpansions {}
+pub(crate) enum InactiveBranches {}
+pub(crate) enum ConstraintTokens {}
+
+impl Request for ConstraintTokens {
+    type Params = ConstraintTokensParams;
+    type Result = Option<Vec<ConstraintSourceToken>>;
+
+    const METHOD: &'static str = "vide/constraintTokens";
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct ConstraintTokensParams {
+    #[serde(flatten)]
+    pub site: MacroExpansionsParams,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct ConstraintSourceToken {
+    pub text: String,
+    pub source: Location,
+}
+
+impl Request for MacroExpansions {
+    type Params = MacroExpansionsParams;
+    type Result = Vec<MacroExpansion>;
+
+    const METHOD: &'static str = "vide/macroExpansions";
+}
+
+impl Request for InactiveBranches {
+    type Params = MacroExpansionsParams;
+    type Result = Option<Vec<lsp_types::Range>>;
+
+    const METHOD: &'static str = "vide/inactiveBranches";
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MacroExpansionsParams {
+    pub text_document: lsp_types::TextDocumentIdentifier,
+    pub range: lsp_types::Range,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct MacroExpansion {
+    pub range: lsp_types::Range,
+    pub text: String,
+}
 
 impl Request for TraceDrivers {
     type Params = TraceParams;
@@ -120,6 +170,10 @@ pub(crate) struct Signal {
     pub signed: Option<bool>,
     #[serde(rename = "packedRange", default, skip_serializing_if = "Option::is_none")]
     pub packed_range: Option<[i32; 2]>,
+    #[serde(rename = "packedDimensions", default, skip_serializing_if = "Option::is_none")]
+    pub packed_dimensions: Option<Vec<[i32; 2]>>,
+    #[serde(rename = "packedDimensionCount", default, skip_serializing_if = "Option::is_none")]
+    pub packed_dimension_count: Option<usize>,
     #[serde(rename = "packedStruct", skip_serializing_if = "Option::is_none")]
     pub packed_struct: Option<Location>,
     #[serde(rename = "lexicalScope", default, skip_serializing_if = "Vec::is_empty")]
@@ -153,6 +207,8 @@ pub(crate) struct Assignment {
     pub location: Location,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<Location>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macro_operator: Option<MacroOperator>,
     pub targets: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hierarchical_targets: Vec<HierarchicalTarget>,
@@ -180,6 +236,8 @@ pub(crate) struct Assignment {
     pub field_value: Option<ide::assignment_trace::AssignmentValue<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_range: Option<[i32; 2]>,
+    #[serde(rename = "targetCoordinates", default, skip_serializing_if = "Option::is_none")]
+    pub target_coordinates: Option<Vec<i32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_index: Option<ide::assignment_trace::AssignmentValue<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,11 +248,26 @@ pub(crate) struct Assignment {
     pub target_indexed_part: Option<ide::assignment_trace::IndexedPartSelect>,
     pub has_unresolved_operands: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_resolved: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latch_process: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delay_free_continuous: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initialization_at_start: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unresolved_control_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MacroOperator {
+    pub name: String,
+    pub source: Location,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<ide::assignment_trace::MacroRewrite>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrapper_definitions: Vec<Location>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -262,6 +335,8 @@ pub(crate) struct GenerateBranch {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Guard {
     pub location: Location,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case_selector: Option<Location>,
     pub taken_when_true: bool,
     pub expression: Option<ide::assignment_trace::GuardExpression<usize>>,
 }
@@ -279,6 +354,14 @@ pub(crate) struct CaseEntry {
     pub selector: Location,
     pub body: Location,
     pub default_branch: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrap_block: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_read: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_capture_scope: Option<Location>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_capture_if_predicates: Vec<Location>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

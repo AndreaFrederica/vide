@@ -11,6 +11,7 @@ use hir_def::{
 };
 use hir_semantics::semantics::{Semantics, SemanticsImpl};
 use hir_ty::TypeSystem;
+use preproc_expand::compilation_plan::source_buffer_path;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use syntax::{
@@ -18,6 +19,7 @@ use syntax::{
     ast::{self, AstNode},
     has_name::HasName,
     has_text_range::HasTextRange,
+    preproc::TokenOrigin,
     token::TokenKindExt,
 };
 use triomphe::Arc;
@@ -104,6 +106,8 @@ pub struct AssignmentRelation {
     pub kind: AssignmentKind,
     pub location: FileRange,
     pub process: Option<FileRange>,
+    pub macro_operator: Option<MacroOperator>,
+    pub latch_process: bool,
     pub targets: Vec<DefId>,
     pub hierarchical_targets: Vec<HierarchicalTarget>,
     pub inputs: Vec<AssignmentInput>,
@@ -118,14 +122,42 @@ pub struct AssignmentRelation {
     pub field_read: Option<(DefId, String)>,
     pub target_field: Option<(DefId, String)>,
     pub target_range: Option<[i32; 2]>,
+    pub target_coordinates: Option<Vec<i32>>,
     pub target_index: Option<AssignmentValue<DefId>>,
     pub target_element_index: Option<AssignmentValue<DefId>>,
     pub target_indexed_part: Option<IndexedPartSelect>,
     pub has_unresolved_operands: bool,
+    pub trigger_resolved: Option<bool>,
     pub delay_free_continuous: bool,
     pub initialization_at_start: bool,
     pub unresolved_control_only: bool,
     unresolved_effects: Vec<TraceLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroOperator {
+    pub name: String,
+    pub source: FileRange,
+    pub rewrite: Option<MacroRewrite>,
+    pub wrapper_definitions: Vec<FileRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroRewrite {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<MacroRewriteSite>,
+    pub prefix: String,
+    pub lhs: String,
+    pub rhs: String,
+    pub suffix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroRewriteSite {
+    pub process: usize,
+    pub statement: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +197,10 @@ pub enum AssignmentValue<T> {
     FillUnknown(char),
     Literal(String, bool),
     Select(T, i32, i32),
+    PackedCoordinateSelect(T, Vec<i32>),
+    PackedIndexedSelect(T, Vec<Self>),
+    PackedPartSelect(T, Vec<Self>, Option<Vec<[i32; 2]>>, Box<Self>, IndexedPartSelect),
+    PackedBoundSelect(T, Vec<Self>, Option<Vec<[i32; 2]>>, Box<Self>, Box<Self>),
     BoundSelect(T, Box<Self>, Box<Self>),
     BitSelect(T, Box<Self>),
     IndexedPartSelect(T, Box<Self>, IndexedPartSelect),
@@ -255,9 +291,32 @@ impl<T> AssignmentValue<T> {
             Self::Select(value, left, right) => {
                 AssignmentValue::Select(convert(value)?, left, right)
             }
+            Self::PackedCoordinateSelect(value, coordinates) => {
+                AssignmentValue::PackedCoordinateSelect(convert(value)?, coordinates)
+            }
+            Self::PackedIndexedSelect(value, coordinates) => AssignmentValue::PackedIndexedSelect(
+                convert(value)?, coordinates.into_iter()
+                    .map(|coordinate| coordinate.try_map(convert)).collect::<Option<_>>()?,
+            ),
+            Self::PackedPartSelect(value, prefix, dimensions, index, part) =>
+                AssignmentValue::PackedPartSelect(
+                    convert(value)?,
+                    prefix.into_iter().map(|coordinate| coordinate.try_map(convert)).collect::<Option<_>>()?,
+                    dimensions,
+                    Box::new(index.try_map(convert)?),
+                    part,
+                ),
             Self::BoundSelect(value, left, right) => AssignmentValue::BoundSelect(
                 convert(value)?, Box::new(left.try_map(convert)?), Box::new(right.try_map(convert)?),
             ),
+            Self::PackedBoundSelect(value, prefix, dimensions, left, right) =>
+                AssignmentValue::PackedBoundSelect(
+                    convert(value)?,
+                    prefix.into_iter().map(|coordinate| coordinate.try_map(convert)).collect::<Option<_>>()?,
+                    dimensions,
+                    Box::new(left.try_map(convert)?),
+                    Box::new(right.try_map(convert)?),
+                ),
             Self::BitSelect(value, index) => {
                 AssignmentValue::BitSelect(convert(value)?, Box::new(index.try_map(convert)?))
             }
@@ -306,6 +365,7 @@ impl<T> AssignmentValue<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssignmentGuard {
     pub location: FileRange,
+    pub case_selector: Option<FileRange>,
     pub taken_when_true: bool,
     pub expression: Option<GuardExpression<DefId>>,
 }
@@ -315,6 +375,10 @@ pub struct CaseEntry {
     pub selector: FileRange,
     pub body: FileRange,
     pub default_branch: bool,
+    pub wrap_block: bool,
+    pub module_read: bool,
+    pub local_capture_scope: Option<FileRange>,
+    pub local_capture_if_predicates: Vec<FileRange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +477,8 @@ pub struct TraceSignal {
     pub declaration: Option<FileRange>,
     pub signed: Option<bool>,
     pub packed_range: Option<[i32; 2]>,
+    pub packed_dimensions: Option<Vec<[i32; 2]>>,
+    pub packed_dimension_count: Option<usize>,
     pub packed_struct: Option<FileRange>,
     pub lexical_scope: Vec<String>,
     pub enum_value: Option<TraceEnumValue>,
@@ -876,6 +942,11 @@ pub(crate) fn module_assignments(
 }
 
 fn trace_signal(db: &dyn WorkspaceSymbolIndexDb, def: DefId) -> TraceSignal {
+    let types = TypeSystem::new(db);
+    let packed_dimensions = types.literal_packed_dimensions_of_def(def)
+        .filter(|dimensions| dimensions.len() > 1);
+    let packed_dimension_count = packed_dimensions.is_none()
+        .then(|| types.packed_dimension_count_of_def(def).filter(|count| *count > 1)).flatten();
     let enum_value = trace_enum_value(db, def);
     let enum_value_unavailable = (enum_value.is_none()
         && matches!(def.declaration_origin(db).loc(db), DefOriginLoc::EnumMember { .. }))
@@ -895,6 +966,8 @@ fn trace_signal(db: &dyn WorkspaceSymbolIndexDb, def: DefId) -> TraceSignal {
         def,
         signed: TypeSystem::new(db).packed_signedness_of_def(def),
         packed_range: TypeSystem::new(db).literal_packed_range_of_def(def),
+        packed_dimensions,
+        packed_dimension_count,
         enum_value,
         enum_value_unavailable,
         package_parameter_value,
@@ -1194,7 +1267,7 @@ fn increment_enum_value(bits: String, signed: bool, offset: usize) -> Option<Tra
 fn trace_lexical_scope(db: &dyn WorkspaceSymbolIndexDb, def: DefId) -> Vec<String> {
     let mut scope = Vec::new();
     let mut owner = def.declaration_origin(db).container_id(db);
-    while matches!(owner.kind(db), OwnerKind::Block | OwnerKind::ProceduralBlock | OwnerKind::Subroutine) {
+    while matches!(owner.kind(db), OwnerKind::Block | OwnerKind::GenerateBlock | OwnerKind::ProceduralBlock | OwnerKind::Subroutine) {
         if let Some(name) = owner.name(db) {
             scope.push(name.to_string());
         }
@@ -1426,6 +1499,8 @@ fn index_task_inputs(
             kind: AssignmentKind::TaskInput,
             location: FileRange { file_id: source_file, range },
             process: None,
+            macro_operator: None,
+            latch_process: false,
             targets: vec![target],
             hierarchical_targets: Vec::new(),
             inputs: Vec::new(),
@@ -1440,10 +1515,12 @@ fn index_task_inputs(
             field_read: None,
             target_field: None,
             target_range: None,
+            target_coordinates: None,
             target_index: None,
             target_element_index: None,
             target_indexed_part: None,
             has_unresolved_operands: false,
+            trigger_resolved: None,
             delay_free_continuous: false,
             initialization_at_start: false,
             unresolved_control_only: false,
@@ -1571,6 +1648,8 @@ fn initializer_relation(
         kind,
         location: FileRange { file_id: location_file, range },
         process: None,
+        macro_operator: None,
+        latch_process: false,
         targets: vec![target],
         hierarchical_targets: Vec::new(),
         inputs: Vec::new(),
@@ -1585,10 +1664,12 @@ fn initializer_relation(
         field_read: lower_field_read(db, bindings, file_id, initializer.expr()),
         target_field: None,
         target_range: None,
+        target_coordinates: None,
         target_index: None,
         target_element_index: None,
         target_indexed_part: None,
         has_unresolved_operands: false,
+        trigger_resolved: None,
         delay_free_continuous: ast::NetDeclaration::cast(parent)
             .is_some_and(|net| net.delay().is_none() && net.strength().is_none())
             && plain_undelayed_continuous_target(db, target),
@@ -1608,6 +1689,173 @@ fn initializer_relation(
         collect_enclosing_controls(db, bindings, file_id, node, &mut relation);
     }
     Some(relation)
+}
+
+fn macro_operator(
+    db: &dyn WorkspaceSymbolIndexDb,
+    file_id: FileId,
+    range: utils::line_index::TextRange,
+    binary: ast::BinaryExpression<'_>,
+) -> Option<MacroOperator> {
+    use utils::line_index::{TextRange, TextSize};
+
+    if db.file_text(file_id).as_bytes().get(usize::from(range.start())) != Some(&b'`') {
+        return None;
+    }
+    let token = SyntaxTokenWithParent {
+        parent: binary.syntax(),
+        tok: binary.operator_token()?,
+    };
+    let index = token.preprocessor_trace_emitted_token_index()?;
+    let parsed = db.parsed_compilation_unit(file_id);
+    let trace = parsed.preprocessor_trace.as_ref()?;
+    let emitted = trace.emitted_tokens.get(index as usize)?;
+    let TokenOrigin::MacroBody { macro_name, body_token_range, expansion_id, parent_expansion_id, .. } = &emitted.origin else {
+        return None;
+    };
+    let source_file_for_buffer = |buffer_id| {
+        let source_buffer = trace.source_buffers.iter().find(|buffer| buffer.buffer_id == buffer_id)?;
+        db.files().iter().copied().find(|&candidate| {
+            source_buffer_path(db, candidate).as_str() == source_buffer.path
+        })
+    };
+    let source_file = source_file_for_buffer(body_token_range.buffer_id)?;
+    let start = u32::try_from(body_token_range.range.start).ok()?;
+    let end = u32::try_from(body_token_range.range.end).ok()?;
+    if db.file_text(source_file).get(body_token_range.range.clone())? != token.tok.raw_text() {
+        return None;
+    }
+    let rewrite = (|| {
+        let statement = binary.syntax().parent()?;
+        let process = std::iter::successors(statement.parent(), |node| node.parent()).find(|node| matches!(
+            node.kind(), SyntaxKind::ALWAYS_FF_BLOCK | SyntaxKind::ALWAYS_BLOCK
+        ))?;
+        if process.text_range()? != range || !matches!(
+            binary.left(),
+            ast::Expression::Name(ast::Name::IdentifierName(_) | ast::Name::IdentifierSelectName(_))
+        ) {
+            return None;
+        }
+        let first = process.first_token()?.preprocessor_trace_emitted_token_index()? as usize;
+        let last = process.tokens().last()?.preprocessor_trace_emitted_token_index()? as usize;
+        let left = binary.syntax().first_token()?.preprocessor_trace_emitted_token_index()? as usize;
+        let semicolon = statement.tokens().last()?.preprocessor_trace_emitted_token_index()? as usize;
+        let operator = index as usize;
+        if !(first < left && left < operator && operator < semicolon && semicolon <= last)
+            || last - first > 256 || trace.emitted_tokens.get(semicolon)?.raw_text != ";"
+        {
+            return None;
+        }
+        let trace_index = db.trace_index(file_id);
+        let usage = |id| trace.events.iter().find(|event| event.macro_expansion_id == Some(id));
+        let mut outer = usage(*expansion_id)?;
+        let mut parent = outer.parent_macro_expansion_id.or(*parent_expansion_id);
+        let mut ancestry = vec![*expansion_id];
+        while let Some(id) = parent {
+            if ancestry.len() > 32 || ancestry.contains(&id) { return None; }
+            ancestry.push(id);
+            outer = usage(id)?;
+            parent = outer.parent_macro_expansion_id;
+        }
+        let call = outer.range.as_ref()?;
+        if call.buffer_id != binary.syntax().root_buffer_id()
+            || call.range.start != usize::from(range.start())
+            || call.range.end != usize::from(range.end())
+        {
+            return None;
+        }
+        let expanded = trace_index.emitted_range_for_call(outer.macro_call_id?)?;
+        let from = expanded.start.raw();
+        let to = from.checked_add(expanded.len)?;
+        if from > first || to <= last || expanded.len > 1024 { return None; }
+
+        let multiple_processes = from != first || to != last + 1;
+        if multiple_processes {
+            // The replacement may span siblings only when each emitted token
+            // belongs to a complete process in the same syntax list.
+            let mut next = from;
+            for node in process.parent()?.children().filter_map(|child| child.as_node()) {
+                let Some(begin) = node.first_token().and_then(|token| token.preprocessor_trace_emitted_token_index()) else {
+                    continue;
+                };
+                let begin = begin as usize;
+                if begin < from || begin >= to { continue; }
+                if begin != next || !matches!(node.kind(), SyntaxKind::ALWAYS_FF_BLOCK | SyntaxKind::ALWAYS_BLOCK) {
+                    return None;
+                }
+                next = node.tokens().last()?.preprocessor_trace_emitted_token_index()? as usize + 1;
+            }
+            if next != to { return None; }
+        }
+
+        let outer_id = *ancestry.last()?;
+        let mut covered = FxHashSet::from_iter(ancestry.iter().copied());
+        for emitted in trace.emitted_tokens.get(from..to)? {
+            let (mut id, mut parent) = match emitted.origin {
+                TokenOrigin::MacroBody { expansion_id, parent_expansion_id, .. } |
+                TokenOrigin::MacroArgument { expansion_id, parent_expansion_id, .. } => (expansion_id, parent_expansion_id),
+                _ => return None,
+            };
+            let mut additional = Vec::new();
+            while !covered.contains(&id) {
+                if ancestry.len() + additional.len() > 32 || additional.contains(&id) { return None; }
+                additional.push(id);
+                id = usage(id)?.parent_macro_expansion_id.or(parent)?;
+                parent = None;
+            }
+            covered.extend(additional.iter().copied());
+            ancestry.extend(additional);
+        }
+        let mut wrapper_definitions = Vec::new();
+        let mut invocation = None;
+        let mut definitions = FxHashSet::from_iter([usage(*expansion_id)?.macro_definition_id?]);
+        for id in ancestry.into_iter().skip(1) {
+            let definition_id = usage(id)?.macro_definition_id?;
+            let definition = trace.events.iter().find(|event| {
+                event.macro_call_id.is_none() && event.macro_definition_id == Some(definition_id)
+            })?;
+            let name = definition.name.as_ref()?;
+            if id == outer_id { invocation = Some(name.raw_text.clone()); }
+            if !definitions.insert(definition_id) { continue; }
+            let position = name.range.as_ref()?;
+            let file_id = source_file_for_buffer(position.buffer_id)?;
+            let start = TextSize::from(u32::try_from(position.range.start).ok()?);
+            let end = TextSize::from(u32::try_from(position.range.end).ok()?);
+            if start > end { return None; }
+            wrapper_definitions.push(FileRange { file_id, range: TextRange::new(start, end) });
+        }
+        let text = |from, to| trace.emitted_tokens.get(from..to).map(|tokens| {
+            tokens.iter().map(|token| token.raw_text.as_str()).collect::<Vec<_>>().join(" ")
+        });
+        let multiple_assignments = process.node_preorder()
+            .filter(|event| matches!(event, WalkEvent::Enter(node)
+                if node.kind() == SyntaxKind::NONBLOCKING_ASSIGNMENT_EXPRESSION))
+            .take(2)
+            .count() > 1;
+        Some((MacroRewrite {
+            invocation,
+            site: (multiple_processes || multiple_assignments).then_some(MacroRewriteSite {
+                process: first - from,
+                statement: left - from,
+            }),
+            prefix: text(from, left)?,
+            lhs: text(left, operator)?,
+            rhs: text(operator + 1, semicolon)?,
+            suffix: text(semicolon + 1, to)?,
+        }, wrapper_definitions))
+    })();
+    let (rewrite, wrapper_definitions) = rewrite
+        .map(|(rewrite, definitions)| (Some(rewrite), definitions))
+        .unwrap_or_default();
+    Some(MacroOperator {
+        name: macro_name.clone(),
+        source: FileRange {
+            file_id: source_file,
+            range: TextRange::new(TextSize::from(start), TextSize::from(end)),
+        },
+        rewrite,
+        wrapper_definitions,
+    })
 }
 
 fn assignment_relation(
@@ -1652,6 +1900,8 @@ fn assignment_relation(
         kind,
         location: FileRange { file_id: location_file, range },
         process: None,
+        macro_operator: macro_operator(db, location_file, range, binary),
+        latch_process: false,
         targets: Vec::new(),
         hierarchical_targets: Vec::new(),
         inputs: Vec::new(),
@@ -1666,10 +1916,12 @@ fn assignment_relation(
         field_read: None,
         target_field: None,
         target_range: None,
+        target_coordinates: None,
         target_index: None,
         target_element_index: None,
         target_indexed_part: None,
         has_unresolved_operands: false,
+        trigger_resolved: None,
         delay_free_continuous: false,
         initialization_at_start: false,
         unresolved_control_only: false,
@@ -1727,6 +1979,16 @@ fn assignment_relation(
             }
             Some(AssignmentValue::Select(target, left, right)) if relation.targets == [target] => {
                 relation.target_range = Some([left, right]);
+                relation.value = lower_value(db, bindings, file_id, binary.right());
+            }
+            Some(AssignmentValue::PackedCoordinateSelect(target, coordinates)) if relation.targets == [target] => {
+                relation.target_coordinates = Some(coordinates);
+                relation.value = lower_value(db, bindings, file_id, binary.right());
+            }
+            Some(index @ (AssignmentValue::PackedIndexedSelect(target, _) |
+                AssignmentValue::PackedPartSelect(target, ..) |
+                AssignmentValue::PackedBoundSelect(target, ..))) if relation.targets == [target] => {
+                relation.target_index = Some(index);
                 relation.value = lower_value(db, bindings, file_id, binary.right());
             }
             Some(AssignmentValue::BitSelect(target, index)) if relation.targets == [target] => {
@@ -1824,6 +2086,14 @@ fn update_relation(
         Some(AssignmentValue::Select(target, left, right)) if relation.targets == [target] => {
             relation.target_range = Some([left, right]);
         }
+        Some(AssignmentValue::PackedCoordinateSelect(target, coordinates)) if relation.targets == [target] => {
+            relation.target_coordinates = Some(coordinates);
+        }
+        Some(index @ (AssignmentValue::PackedIndexedSelect(target, _) |
+            AssignmentValue::PackedPartSelect(target, ..) |
+            AssignmentValue::PackedBoundSelect(target, ..))) if relation.targets == [target] => {
+            relation.target_index = Some(index);
+        }
         Some(AssignmentValue::BitSelect(target, index)) if relation.targets == [target] => {
             relation.target_index = Some(*index);
         }
@@ -1846,6 +2116,8 @@ fn unresolved_effect_relation(
         kind,
         location: FileRange { file_id: location_file, range },
         process: None,
+        macro_operator: None,
+        latch_process: false,
         targets: Vec::new(),
         hierarchical_targets: Vec::new(),
         inputs: Vec::new(),
@@ -1860,10 +2132,12 @@ fn unresolved_effect_relation(
         field_read: None,
         target_field: None,
         target_range: None,
+        target_coordinates: None,
         target_index: None,
         target_element_index: None,
         target_indexed_part: None,
         has_unresolved_operands: true,
+        trigger_resolved: None,
         delay_free_continuous: false,
         initialization_at_start: false,
         unresolved_control_only: false,
@@ -1934,6 +2208,31 @@ fn lower_word_read(
     Some((signal, lower_value(db, bindings, file_id, select.expr())?))
 }
 
+fn signing_system_cast(
+    invocation: ast::InvocationExpression<'_>,
+) -> Option<(bool, ast::Expression<'_>)> {
+    let signed = match crate::signature_help::system_identifier_of(invocation.left()).as_deref() {
+        Some("$signed") => true,
+        Some("$unsigned") => false,
+        _ => return None,
+    };
+    let arguments = invocation.arguments()?;
+    let mut arguments = arguments.parameters().children();
+    let ast::Argument::OrderedArgument(argument) = arguments.next()? else {
+        return None;
+    };
+    if arguments.next().is_some() {
+        return None;
+    }
+    let ast::PropertyExpr::SimplePropertyExpr(property) = argument.expr() else {
+        return None;
+    };
+    let ast::SequenceExpr::SimpleSequenceExpr(sequence) = property.expr() else {
+        return None;
+    };
+    sequence.repetition().is_none().then(|| (signed, sequence.expr()))
+}
+
 fn lower_value(
     db: &dyn WorkspaceSymbolIndexDb,
     bindings: &GenericInterfaceTypes,
@@ -2000,17 +2299,57 @@ fn lower_value_at_depth(
             })
         }
         Expression::Name(Name::IdentifierSelectName(name)) => {
-            let mut selectors = name.selectors().children();
-            let selector = selectors.next()?.selector()?;
-            if selectors.next().is_some() {
-                return None;
-            }
             let def = data_def(
                 db, bindings,
                 file_id,
                 SyntaxTokenWithParent { parent: name.syntax(), tok: name.identifier()? },
             )?;
-            lower_select(db, def, selector, lower)
+            let selectors = name.selectors().children().map(|select| select.selector())
+                .collect::<Option<Vec<_>>>()?;
+            let types = TypeSystem::new(db);
+            if let Some(count) = types.packed_dimension_count_of_def(def).filter(|count| *count > 1) {
+                if selectors.is_empty() || selectors.len() > count {
+                    return None;
+                }
+                let (last, prefix) = selectors.split_last()?;
+                let mut coordinates = prefix.iter().map(|selector| {
+                    let ast::Selector::BitSelect(select) = selector else { return None };
+                    lower(select.expr())
+                }).collect::<Option<Vec<_>>>()?;
+                match last {
+                    ast::Selector::BitSelect(select) => coordinates.push(lower(select.expr())?),
+                    selector => {
+                        let (index, part) = match lower_packed_selector(def, *selector, lower)? {
+                            AssignmentValue::IndexedPartSelect(_, index, part) => (index, part),
+                            AssignmentValue::Select(_, left, right) => (
+                                Box::new(AssignmentValue::Literal(format!("{right:032b}"), true)),
+                                IndexedPartSelect {
+                                    width: left.abs_diff(right) + 1,
+                                    ascending_indices: left >= right,
+                                },
+                            ),
+                            AssignmentValue::BoundSelect(_, left, right) => {
+                                return Some(AssignmentValue::PackedBoundSelect(
+                                    def, coordinates, types.literal_packed_dimensions_of_def(def), left, right,
+                                ));
+                            }
+                            _ => return None,
+                        };
+                        return Some(AssignmentValue::PackedPartSelect(
+                            def, coordinates, types.literal_packed_dimensions_of_def(def), index, part,
+                        ));
+                    }
+                }
+                let Some(point) = coordinates.iter().map(packed_literal_coordinate).collect::<Option<Vec<_>>>() else {
+                    return Some(AssignmentValue::PackedIndexedSelect(def, coordinates));
+                };
+                return match types.literal_packed_dimensions_of_def(def) {
+                    Some(dimensions) => lower_packed_coordinates(def, &dimensions, &point),
+                    None => Some(AssignmentValue::PackedCoordinateSelect(def, point)),
+                };
+            }
+            let [selector] = selectors.as_slice() else { return None };
+            lower_select(db, def, *selector, lower)
         }
         Expression::ElementSelectExpression(select) => {
             let AssignmentValue::Signal(def) = lower(select.left())? else {
@@ -2081,6 +2420,10 @@ fn lower_value_at_depth(
                 TokenKind::UNSIGNED_KEYWORD => false,
                 _ => return None,
             };
+            Some(AssignmentValue::Cast(None, signed, false, boxed(inner)?))
+        }
+        Expression::InvocationExpression(invocation) => {
+            let (signed, inner) = signing_system_cast(invocation)?;
             Some(AssignmentValue::Cast(None, signed, false, boxed(inner)?))
         }
         Expression::PrefixUnaryExpression(unary) => {
@@ -2229,6 +2572,48 @@ fn lower_packed_selector<'a>(
         }
     };
     (left.abs_diff(right) < 4096).then_some(AssignmentValue::Select(def, left, right))
+}
+
+fn packed_literal_coordinate(value: &AssignmentValue<DefId>) -> Option<i32> {
+    match value {
+        AssignmentValue::UnsignedBit(bit) => Some(i32::from(*bit)),
+        AssignmentValue::Literal(bits, signed) => {
+            let value = EnumArithmetic::from_bits(bits, *signed)?;
+            if *signed {
+                i32::try_from(value.signed_bits as i128).ok()
+            } else {
+                i32::try_from(value.unsigned_bits).ok()
+            }
+        }
+        AssignmentValue::Unary(ValueUnary::Negate, operand) => packed_literal_coordinate(operand)?.checked_neg(),
+        _ => None,
+    }
+}
+
+fn lower_packed_coordinates(
+    def: DefId,
+    dimensions: &[[i32; 2]],
+    point: &[i32],
+) -> Option<AssignmentValue<DefId>> {
+    let mut offset = 0i64;
+    let mut width = 1i64;
+    let mut selection_width = 1i64;
+    for (index, [left, right]) in dimensions.iter().copied().enumerate().rev() {
+        let size = i64::from(left.abs_diff(right)) + 1;
+        if let Some(&coordinate) = point.get(index) {
+            if coordinate < left.min(right) || coordinate > left.max(right) {
+                return None;
+            }
+            offset = offset.checked_add(width.checked_mul(i64::from(coordinate.abs_diff(right)))?)?;
+        } else {
+            selection_width = selection_width.checked_mul(size)?;
+        }
+        width = width.checked_mul(size)?;
+    }
+    if selection_width > 4096 || width - 1 > i64::from(i32::MAX) {
+        return None;
+    }
+    Some(AssignmentValue::Select(def, (offset + selection_width - 1) as i32, offset as i32))
 }
 
 fn generate_case_clause(item: ast::CaseItem<'_>) -> Option<SyntaxNode<'_>> {
@@ -2413,6 +2798,7 @@ fn collect_enclosing_controls(
                 | SyntaxKind::ALWAYS_FF_BLOCK
                 | SyntaxKind::ALWAYS_LATCH_BLOCK
         ) {
+            relation.latch_process = ancestor.kind() == SyntaxKind::ALWAYS_LATCH_BLOCK;
             relation.process = ancestor
                 .text_range()
                 .and_then(|range| resolve_source_range(db, file_id.into(), range))
@@ -2429,6 +2815,7 @@ fn collect_enclosing_controls(
             {
                 relation.guards.push(AssignmentGuard {
                     location: FileRange { file_id: source_file, range },
+                    case_selector: None,
                     taken_when_true: child == conditional.statement().syntax(),
                     expression: guard_expression(db, bindings, file_id, conditional.predicate()),
                 });
@@ -2587,6 +2974,37 @@ fn procedural_loop_condition<'a>(
     })
 }
 
+fn case_entry_sampleable(term: &AssignmentValue<DefId>) -> bool {
+    match term {
+        AssignmentValue::Signal(_) | AssignmentValue::Select(..) |
+        AssignmentValue::Literal(..) | AssignmentValue::UnsignedBit(_) |
+        AssignmentValue::FillBit(_) | AssignmentValue::FillUnknown(_) => true,
+        AssignmentValue::BitSelect(_, index) | AssignmentValue::IndexedPartSelect(_, index, _) =>
+            case_entry_sampleable(index),
+        AssignmentValue::PackedIndexedSelect(_, indices) =>
+            indices.iter().all(case_entry_sampleable),
+        AssignmentValue::PackedPartSelect(_, prefix, Some(_), index, _) =>
+            prefix.iter().all(case_entry_sampleable) && case_entry_sampleable(index),
+        AssignmentValue::Unary(_, input) => case_entry_sampleable(input),
+        AssignmentValue::Binary(
+            ValueBinary::BitAnd | ValueBinary::BitOr | ValueBinary::BitXor |
+            ValueBinary::And | ValueBinary::Or |
+            ValueBinary::Add | ValueBinary::Subtract | ValueBinary::Multiply |
+            ValueBinary::Divide | ValueBinary::Modulo |
+            ValueBinary::ShiftLeft | ValueBinary::ShiftRight | ValueBinary::ArithmeticShiftRight |
+            ValueBinary::Equal | ValueBinary::NotEqual |
+            ValueBinary::CaseEqual | ValueBinary::CaseNotEqual |
+            ValueBinary::Less | ValueBinary::LessEqual | ValueBinary::Greater | ValueBinary::GreaterEqual,
+            left,
+            right,
+        ) => case_entry_sampleable(left) && case_entry_sampleable(right),
+        AssignmentValue::Concat(parts) => parts.iter().all(case_entry_sampleable),
+        AssignmentValue::Conditional(condition, left, right) =>
+            [condition, left, right].into_iter().all(|part| case_entry_sampleable(part)),
+        _ => false,
+    }
+}
+
 fn collect_case_controls<'a>(
     db: &dyn WorkspaceSymbolIndexDb,
     bindings: &GenericInterfaceTypes,
@@ -2614,29 +3032,88 @@ fn collect_case_controls<'a>(
         collect_operands(db, bindings, file_id, expr, AssignmentInputKind::Control, false, relation);
     };
     collect(case.expr().syntax(), relation);
+    let case_selector = case.expr().syntax().text_range()
+        .and_then(|range| resolve_source_range(db, file_id.into(), range))
+        .map(|(file_id, range)| FileRange { file_id, range });
     let default_branch = child.kind() == SyntaxKind::DEFAULT_CASE_ITEM;
-    if let Some((AssignmentValue::Signal(_), labels, _)) = &case_match
-        && labels.iter().flatten().all(|term| matches!(
-            term,
-            AssignmentValue::Signal(_) | AssignmentValue::Literal(..) |
-            AssignmentValue::UnsignedBit(_) | AssignmentValue::FillBit(_) |
-            AssignmentValue::FillUnknown(_)
-        ))
+    if let Some((selector, labels, _)) = &case_match
+        && case_entry_sampleable(selector)
+        && labels.iter().flatten().all(case_entry_sampleable)
         && let Some(arm) = ast::CaseItem::cast(child)
         && let Some(body) = generate_case_clause(arm)
-        && !ast::BlockStatement::cast(body).is_some_and(|block| {
-            body.kind() != SyntaxKind::SEQUENTIAL_BLOCK_STATEMENT ||
-                block.items().children().any(|item| ast::Statement::cast(item.syntax()).is_none())
-        })
     {
+        let block = ast::BlockStatement::cast(body);
+        let wrap_block = block.is_some_and(|block| {
+            block.items().children().any(|item| ast::Statement::cast(item.syntax()).is_none())
+        });
+        let named_declarations = wrap_block && block.is_some_and(|block| block.name().is_some());
+        let module_operand = |def: DefId| {
+            (def.declaration_origin(db).container_id(db).kind(db) == OwnerKind::Module)
+                .then_some(def)
+        };
+        let module_read = named_declarations &&
+            std::iter::once(selector).chain(labels.iter().flatten())
+                .all(|term| term.clone().try_map(&module_operand).is_some());
         let location = |node: SyntaxNode<'_>| {
             let (file_id, range) = resolve_source_range(db, file_id.into(), node.text_range()?)?;
             Some(FileRange { file_id, range })
         };
-        if let (Some(selector), Some(body)) = (location(case.expr().syntax()), location(body))
+        let local_capture = (named_declarations && !module_read).then(|| {
+            let mut statement = case.syntax();
+            let mut predicates = Vec::new();
+            // A named arm with shadowing declarations needs the outer-scope values.
+            // Bare conditional arms can share a snapshot taken before the outermost if.
+            let scope = loop {
+                let parent = statement.parent()?;
+                let conditional = if let Some(clause) = ast::ElseClause::cast(parent) {
+                    if clause.clause().syntax() != statement {
+                        return None;
+                    }
+                    ast::ConditionalStatement::cast(parent.parent()?)?
+                } else if let Some(conditional) = ast::ConditionalStatement::cast(parent) {
+                    if conditional.statement().syntax() != statement {
+                        return None;
+                    }
+                    conditional
+                } else {
+                    break parent;
+                };
+                if conditional.label().is_some() || conditional.attributes().children().next().is_some() {
+                    return None;
+                }
+                let predicate = conditional.predicate();
+                let mut conditions = predicate.conditions().children();
+                let condition = conditions.next()?;
+                if conditions.next().is_some() || condition.matches_clause().is_some() ||
+                    !can_sample_wait(condition.expr(), 0)
+                {
+                    return None;
+                }
+                predicates.push(location(predicate.syntax())?);
+                statement = conditional.syntax();
+            };
+            let block = ast::BlockStatement::cast(scope)?;
+            if scope.kind() != SyntaxKind::SEQUENTIAL_BLOCK_STATEMENT ||
+                !block.items().children().any(|item| item.syntax() == statement)
+            {
+                return None;
+            }
+            predicates.reverse();
+            Some((location(scope)?, predicates))
+        }).flatten();
+        let sampleable_scope = block.is_none_or(|_| body.kind() == SyntaxKind::SEQUENTIAL_BLOCK_STATEMENT)
+            && (!named_declarations || module_read || local_capture.is_some());
+        if sampleable_scope
+            && let (Some(selector), Some(body)) = (location(case.expr().syntax()), location(body))
             && selector.file_id == body.file_id
         {
-            relation.case_entries.push(CaseEntry { selector, body, default_branch });
+            let (local_capture_scope, local_capture_if_predicates) = local_capture
+                .map(|(scope, predicates)| (Some(scope), predicates))
+                .unwrap_or_default();
+            relation.case_entries.push(CaseEntry {
+                selector, body, default_branch, wrap_block: wrap_block && !named_declarations,
+                module_read, local_capture_scope, local_capture_if_predicates,
+            });
         }
     }
     let guard_start = relation.guards.len();
@@ -2670,6 +3147,7 @@ fn collect_case_controls<'a>(
                     }
                     Some(AssignmentGuard {
                         location,
+                        case_selector,
                         taken_when_true: selected,
                         expression: Some(GuardExpression::Value(AssignmentValue::CaseMatch(
                             Box::new(selector.clone()),
@@ -2741,10 +3219,16 @@ fn case_item_location(
     file_id: FileId,
     item: ast::StandardCaseItem<'_>,
 ) -> Option<FileRange> {
-    let first_label = item.expressions().children().next()?;
-    let (file_id, range) =
+    let mut labels = item.expressions().children();
+    let first_label = labels.next()?;
+    let (source_file, first) =
         resolve_source_range(db, file_id.into(), first_label.syntax().text_range()?)?;
-    Some(FileRange { file_id, range })
+    let range = labels
+        .last()
+        .and_then(|label| resolve_source_range(db, file_id.into(), label.syntax().text_range()?))
+        .filter(|(last_file, last)| *last_file == source_file && last.start() >= first.start())
+        .map_or(first, |(_, last)| first.cover(last));
+    Some(FileRange { file_id: source_file, range })
 }
 
 fn guard_expression(
@@ -2992,6 +3476,7 @@ fn collect_trigger_inputs(
             Some(TokenKind::EDGE_KEYWORD) => TriggerEdge::Either,
             _ => TriggerEdge::Change,
         };
+        let input_count = relation.inputs.len();
         collect_operands(
             db, bindings,
             file_id,
@@ -3000,6 +3485,15 @@ fn collect_trigger_inputs(
             false,
             relation,
         );
+        let mut expression = signal_event.expr();
+        while let ast::Expression::PrimaryExpression(ast::PrimaryExpression::ParenthesizedExpression(inner)) = expression {
+            expression = inner.expression();
+        }
+        let simple_signal = matches!(expression, ast::Expression::Name(ast::Name::IdentifierName(_)));
+        let resolved = relation.inputs.len() == input_count + 1
+            && simple_signal
+            && signal_event.iff_clause().is_none();
+        relation.trigger_resolved = Some(relation.trigger_resolved.unwrap_or(true) && resolved);
         if let Some(iff) = signal_event.iff_clause() {
             relation.has_unresolved_operands = true;
             collect_operands(
@@ -3011,7 +3505,7 @@ fn collect_trigger_inputs(
                 relation,
             );
         }
-        if !matches!(signal_event.expr(), ast::Expression::Name(ast::Name::IdentifierName(_))) {
+        if !simple_signal {
             relation.has_unresolved_operands = true;
         }
     }
@@ -3067,10 +3561,10 @@ fn collect_operands(
         if let WalkEvent::Enter(SyntaxElement::Node(node)) = event
             && let Some(invocation) = ast::InvocationExpression::cast(node)
         {
-            let system_name = crate::signature_help::system_identifier_of(invocation.left());
-            if matches!(system_name.as_deref(), Some("$signed" | "$unsigned")) {
+            if signing_system_cast(invocation).is_some() {
                 continue;
             }
+            let system_name = crate::signature_help::system_identifier_of(invocation.left());
             relation.has_unresolved_operands = true;
             if let Some(callee) = local_callee(db, file_id, invocation) {
                 collect_subroutine_reads(db, callee, kind, relation);
@@ -3092,6 +3586,13 @@ fn collect_operands(
         let WalkEvent::Enter(SyntaxElement::Token(token)) = event else {
             continue;
         };
+        if token.kind() == TokenKind::SYSTEM_IDENTIFIER
+            && token.parent.parent().and_then(ast::InvocationExpression::cast).is_some_and(
+                |call| call.left().syntax() == token.parent && signing_system_cast(call).is_some(),
+            )
+        {
+            continue;
+        }
         if !token.kind().name_like() {
             continue;
         }
@@ -3429,6 +3930,141 @@ endmodule
         assert_eq!(range("q"), Some([2, -1]));
         assert_eq!(range("ascending"), Some([-1, 2]));
         assert_eq!(range("parameterized"), None);
+    }
+
+    #[test]
+    fn trace_keeps_the_definitions_of_transparent_macro_wrappers() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+`define UPDATE(Q, D, CLK) always_ff @(posedge (CLK)) Q <= (D);
+`define FORWARD(Q, D, CLK) `UPDATE(Q, D, CLK)
+`define WRAP(Q, D, CLK) `FORWARD(Q, D, CLK)
+`define WITH_SIBLING(Q, R, D, CLK) `UPDATE(Q, D, CLK) `UPDATE(R, D, CLK)
+module tb(input logic clk, d, output logic /*marker:q*/q,
+          output logic /*marker:r*/r, output logic /*marker:sibling*/sibling);
+    `WRAP(q, d, clk)
+    `WITH_SIBLING(r, sibling, d, clk)
+endmodule
+"#,
+            "/trace_macro_wrappers.sv",
+        );
+        let analysis = host.make_analysis();
+        let trace = |marker| analysis.trace_file_assignments(
+            position(file, &markers, marker),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 2, max_signals: 8, max_assignments: 8 },
+        ).unwrap().unwrap();
+        let q = trace("q");
+        let driver = q.assignments.iter().find(|assignment| assignment.targets == [q.root]).unwrap();
+        let operator = driver.macro_operator.as_ref().unwrap();
+        assert_eq!(operator.rewrite.as_ref().unwrap().invocation.as_deref(), Some("WRAP"));
+        let text = host.raw_db().file_text(file);
+        let names = operator.wrapper_definitions.iter().map(|source| {
+            assert_eq!(source.file_id, file);
+            &text[usize::from(source.range.start())..usize::from(source.range.end())]
+        }).collect::<Vec<_>>();
+        assert_eq!(names, ["FORWARD", "WRAP"]);
+        let r = trace("r");
+        let driver = r.assignments.iter().find(|assignment| assignment.targets == [r.root]).unwrap();
+        let first = driver.macro_operator.as_ref().unwrap().rewrite.as_ref().unwrap();
+        assert_eq!(first.site.as_ref().unwrap().process, 0);
+        assert!(first.suffix.starts_with("always_ff"));
+        let sibling = trace("sibling");
+        let driver = sibling.assignments.iter().find(|assignment| assignment.targets == [sibling.root]).unwrap();
+        let second = driver.macro_operator.as_ref().unwrap().rewrite.as_ref().unwrap();
+        assert!(second.prefix.starts_with(&format!("{} {} <= {} ; ", first.prefix, first.lhs, first.rhs)));
+        assert!(second.site.as_ref().unwrap().process > first.site.as_ref().unwrap().statement);
+    }
+
+    #[test]
+    fn traces_repeated_assignment_macro_calls_in_one_process() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+`define PUT(Q, D) Q <= D;
+`define WRITES(Q, A, B, C, EN) always @(posedge C) begin `PUT(Q, A) if (EN) `PUT(Q, B) end
+module tb(input logic a, b, clk, en, output logic /*marker:q*/q);
+    `WRITES(q, a, b,
+            clk, en)
+endmodule
+"#,
+            "/trace_repeated_macro_writes.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "q"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 2, max_signals: 8, max_assignments: 8 },
+        ).unwrap().unwrap();
+        let assignments = trace.assignments.iter().filter(|assignment| assignment.targets == [trace.root])
+            .collect::<Vec<_>>();
+        assert_eq!(assignments.len(), 2);
+        assert_eq!(assignments[0].location, assignments[1].location);
+        let operators = assignments.iter().map(|assignment| assignment.macro_operator.as_ref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(operators[0].source, operators[1].source);
+        let sites = operators.iter().map(|operator| operator.rewrite.as_ref().unwrap().site.as_ref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(sites[0].process, sites[1].process);
+        assert_ne!(sites[0].statement, sites[1].statement);
+    }
+
+    #[test]
+    fn traces_the_operator_in_the_macro_body_and_keeps_the_call_site() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+`define UPDATE(Q, D, CLK) always_ff @(posedge (CLK)) Q <= (D);
+module tb(input logic clk, d, output logic /*marker:q*/q, output logic /*marker:r*/r);
+    `UPDATE(q, d, clk)
+    always_ff @(posedge clk) r <= q;
+endmodule
+"#,
+            "/trace_macro.sv",
+        );
+        let analysis = host.make_analysis();
+        let trace = |marker| analysis.trace_file_assignments(
+            position(file, &markers, marker),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 2, max_signals: 8, max_assignments: 8 },
+        ).unwrap().unwrap();
+        let q = trace("q");
+        let driver = q.assignments.iter().find(|assignment| assignment.targets == [q.root]).unwrap();
+        let text = host.raw_db().file_text(file);
+        let slice = |range: utils::line_index::TextRange| {
+            &text[usize::from(range.start())..usize::from(range.end())]
+        };
+        assert_eq!(slice(driver.location.range), "`UPDATE(q, d, clk)");
+        let origin = driver.macro_operator.as_ref().unwrap();
+        assert_eq!(origin.name, "UPDATE");
+        assert_eq!(origin.source.file_id, file);
+        assert_eq!(slice(origin.source.range), "<=");
+        assert!(origin.source.range.end() < driver.location.range.start());
+        let r = trace("r");
+        assert!(r.assignments.iter().any(|assignment| {
+            assignment.targets == [r.root] && assignment.macro_operator.is_none()
+        }));
+    }
+
+    #[test]
+    fn lowers_packed_coordinate_reads_in_declaration_order() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tb(input wire [1:0][-1:2] data, output wire [4:0] /*marker:q*/q);
+    assign q = {data[1], data[0][-1]};
+endmodule
+"#,
+            "/packed_coordinates.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "q"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 2, max_signals: 8, max_assignments: 8 },
+        ).unwrap().unwrap();
+        let input = trace.signals.iter().find(|signal| signal.name == "data").unwrap();
+        assert_eq!(input.packed_dimensions.as_deref(), Some([[1, 0], [-1, 2]].as_slice()));
+        assert!(trace.assignments.iter().any(|assignment| matches!(
+            &assignment.value,
+            Some(AssignmentValue::Concat(parts))
+                if parts == &[AssignmentValue::Select(input.def, 7, 4), AssignmentValue::Select(input.def, 3, 3)]
+        )));
     }
 
     #[test]
@@ -5037,8 +5673,14 @@ endmodule
             .unwrap()
             .unwrap();
         assert_eq!(matrix.assignments.len(), 1);
-        assert!(matrix.assignments[0].target_index.is_none());
-        assert_eq!(matrix.assignments[0].target_element_index, Some(AssignmentValue::Signal(downstream.root)));
+        assert_eq!(
+            matrix.assignments[0].target_index,
+            Some(AssignmentValue::PackedIndexedSelect(
+                matrix.root,
+                vec![AssignmentValue::Signal(downstream.root)],
+            )),
+        );
+        assert!(matrix.assignments[0].target_element_index.is_none());
         assert!(matrix.assignments[0].value.is_some());
         let memory = analysis
             .trace_file_assignments(
@@ -5128,6 +5770,76 @@ endmodule
                     width: 2, ascending_indices: true,
                 }))));
             }
+        }
+    }
+
+    #[test]
+    fn lowers_multidimensional_indexed_part_targets() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tb(input logic clk, input logic row, input logic [1:0] col, input logic [1:0] data);
+    logic [1:0][0:3] /*marker:matrix*/matrix;
+    always @(posedge clk) matrix[row][col -: 2] <= data;
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "matrix"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 1, max_signals: 16, max_assignments: 8 },
+        ).unwrap().unwrap();
+        let write = trace.assignments.iter().find(|write| write.targets == [trace.root]).unwrap();
+        let signal = |name| trace.signals.iter().find(|signal| signal.name == name).unwrap().def;
+        assert_eq!(write.target_index, Some(AssignmentValue::PackedPartSelect(
+            trace.root,
+            vec![AssignmentValue::Signal(signal("row"))],
+            Some(vec![[1, 0], [0, 3]]),
+            Box::new(AssignmentValue::Signal(signal("col"))),
+            IndexedPartSelect { width: 2, ascending_indices: false },
+        )));
+        assert_eq!(write.value, Some(AssignmentValue::Signal(signal("data"))));
+        assert!(!write.has_unresolved_operands);
+    }
+
+    #[test]
+    fn lowers_signed_system_calls_in_packed_write_selectors() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tb(input logic clk, input logic [2:0] index, input logic [1:0] data);
+    logic [0:9] /*marker:ascending*/ascending;
+    logic [9:0] /*marker:descending*/descending;
+    always @(posedge clk) begin
+        ascending[$signed(index[2:0]) -: 2] <= data;
+        descending[$unsigned(index[2:0]) +: 2] <= data;
+    end
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let analysis = host.make_analysis();
+        for (name, signed) in [("ascending", true), ("descending", false)] {
+            let trace = analysis
+                .trace_file_assignments(
+                    position(file, &markers, name),
+                    TraceDirection::Drivers,
+                    TraceBudget { max_depth: 1, max_signals: 16, max_assignments: 8 },
+                )
+                .unwrap()
+                .unwrap();
+            let write = trace.assignments.iter().find(|write| write.targets == [trace.root]).unwrap();
+            let index = trace.signals.iter().find(|signal| signal.name == "index").unwrap().def;
+            assert_eq!(
+                write.target_index,
+                Some(AssignmentValue::Cast(None, signed, false, Box::new(
+                    AssignmentValue::Select(index, 2, 0),
+                ))),
+            );
+            assert_eq!(
+                write.target_indexed_part,
+                Some(IndexedPartSelect { width: 2, ascending_indices: !signed }),
+            );
+            assert!(!write.has_unresolved_operands);
         }
     }
 

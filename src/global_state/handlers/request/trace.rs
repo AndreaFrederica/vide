@@ -9,13 +9,64 @@ use crate::{
         lsp_error::LspError,
         to_proto,
         trace::{
-            Assignment, Frontier, GenerateBranch, GenerateLabel, Guard,
+            Assignment, ConstraintSourceToken, ConstraintTokensParams, Frontier, GenerateBranch, GenerateLabel, Guard,
             HierarchicalReferenceModule, HierarchicalTarget, Input,
-            InterfaceArrayAccess, Signal, TRACE_VERSION, TraceCompilation, TraceParams,
+            InterfaceArrayAccess, MacroExpansion, MacroExpansionsParams, Signal, TRACE_VERSION, TraceCompilation, TraceParams,
             TraceResult,
         },
     },
 };
+
+pub(crate) fn handle_macro_expansions(
+    snap: GlobalStateSnapshot,
+    params: MacroExpansionsParams,
+) -> anyhow::Result<Vec<MacroExpansion>> {
+    check_project_ready(&snap)?;
+    let file = from_proto::file_range(&snap, &params.text_document.uri, params.range)?;
+    let info = snap.line_info(file.file_id)?;
+    Ok(snap
+        .analysis
+        .macro_expansions(file.file_id, file.range)?
+        .into_iter()
+        .map(|expansion| MacroExpansion {
+            range: to_proto::range(&info, expansion.range),
+            text: expansion.info,
+        })
+        .collect())
+}
+
+pub(crate) fn handle_inactive_branches(
+    snap: GlobalStateSnapshot,
+    params: MacroExpansionsParams,
+) -> anyhow::Result<Option<Vec<lsp_types::Range>>> {
+    check_project_ready(&snap)?;
+    let file = from_proto::file_range(&snap, &params.text_document.uri, params.range)?;
+    let info = snap.line_info(file.file_id)?;
+    Ok(snap.analysis.agreed_inactive_ranges(file.file_id, file.range)?.map(|ranges| {
+        ranges.into_iter().map(|range| to_proto::range(&info, range)).collect()
+    }))
+}
+
+pub(crate) fn handle_constraint_tokens(
+    snap: GlobalStateSnapshot,
+    params: ConstraintTokensParams,
+) -> anyhow::Result<Option<Vec<ConstraintSourceToken>>> {
+    check_project_ready(&snap)?;
+    let file = from_proto::file_range(&snap, &params.site.text_document.uri, params.site.range)?;
+    let Some(tokens) = snap.analysis.constraint_tokens(file.file_id, file.range, &params.name)? else {
+        return Ok(None);
+    };
+    tokens.into_iter().map(|token| {
+        let info = snap.line_info(token.file_id)?;
+        Ok(ConstraintSourceToken {
+            text: token.text,
+            source: lsp_types::Location {
+                uri: snap.url(token.file_id)?,
+                range: to_proto::range(&info, token.range),
+            },
+        })
+    }).collect::<anyhow::Result<Vec<_>>>().map(Some)
+}
 
 pub(crate) fn handle_trace_drivers(
     snap: GlobalStateSnapshot,
@@ -31,11 +82,7 @@ pub(crate) fn handle_trace_loads(
     trace(snap, params, TraceDirection::Loads)
 }
 
-fn trace(
-    snap: GlobalStateSnapshot,
-    params: TraceParams,
-    direction: TraceDirection,
-) -> anyhow::Result<Option<TraceResult>> {
+fn check_project_ready(snap: &GlobalStateSnapshot) -> anyhow::Result<()> {
     if !snap.workspace_ready {
         return Err(LspError::new(
             lsp_server::ErrorCode::ContentModified as i32,
@@ -43,6 +90,15 @@ fn trace(
         )
         .into());
     }
+    Ok(())
+}
+
+fn trace(
+    snap: GlobalStateSnapshot,
+    params: TraceParams,
+    direction: TraceDirection,
+) -> anyhow::Result<Option<TraceResult>> {
+    check_project_ready(&snap)?;
     let position = from_proto::file_position(&snap, params.position)?;
     let budget = TraceBudget {
         max_depth: params.options.max_depth.unwrap_or(32).min(256),
@@ -133,6 +189,8 @@ fn trace(
                 has_more_hierarchical_modules: more_modules.then_some(true),
                 signed: signal.signed,
                 packed_range: signal.packed_range,
+                packed_dimensions: signal.packed_dimensions,
+                packed_dimension_count: signal.packed_dimension_count,
                 packed_struct,
                 lexical_scope: signal.lexical_scope,
                 enum_value: signal.enum_value,
@@ -232,6 +290,16 @@ fn trace(
                     .process
                     .map(|range| to_proto::location(&snap, range))
                     .transpose()?,
+                macro_operator: assignment.macro_operator.map(|operator| {
+                    Ok::<_, anyhow::Error>(crate::lsp_ext::trace::MacroOperator {
+                        name: operator.name,
+                        source: to_proto::location(&snap, operator.source)?,
+                        rewrite: operator.rewrite,
+                        wrapper_definitions: operator.wrapper_definitions.into_iter()
+                            .map(|location| to_proto::location(&snap, location))
+                            .collect::<anyhow::Result<Vec<_>>>()?,
+                    })
+                }).transpose()?,
                 targets: assignment.targets.into_iter().map(|target| ids[&target]).collect(),
                 hierarchical_targets: assignment
                     .hierarchical_targets
@@ -274,6 +342,9 @@ fn trace(
                     .map(|guard| {
                         Ok(Guard {
                             location: to_proto::location(&snap, guard.location)?,
+                            case_selector: guard.case_selector
+                                .map(|selector| to_proto::location(&snap, selector))
+                                .transpose()?,
                             taken_when_true: guard.taken_when_true,
                             expression: guard.expression.and_then(|expression| {
                                 expression.try_map(&|def| ids.get(&def).copied())
@@ -288,6 +359,13 @@ fn trace(
                         selector: to_proto::location(&snap, entry.selector)?,
                         body: to_proto::location(&snap, entry.body)?,
                         default_branch: entry.default_branch,
+                        wrap_block: entry.wrap_block,
+                        module_read: entry.module_read,
+                        local_capture_scope: entry.local_capture_scope
+                            .map(|scope| to_proto::location(&snap, scope)).transpose()?,
+                        local_capture_if_predicates: entry.local_capture_if_predicates.into_iter()
+                            .map(|predicate| to_proto::location(&snap, predicate))
+                            .collect::<anyhow::Result<Vec<_>>>()?,
                     }))
                     .collect::<anyhow::Result<Vec<_>>>()?,
                 wait_entries: assignment.wait_entries.into_iter()
@@ -323,11 +401,14 @@ fn trace(
                     })
                     .collect(),
                 has_unresolved_operands: assignment.has_unresolved_operands,
+                trigger_resolved: assignment.trigger_resolved,
+                latch_process: assignment.latch_process.then_some(true),
                 delay_free_continuous: assignment.delay_free_continuous.then_some(true),
                 initialization_at_start: assignment.initialization_at_start.then_some(true),
                 unresolved_control_only: (assignment.unresolved_control_only && value.is_some())
                     .then_some(true),
                 target_range: assignment.target_range,
+                target_coordinates: assignment.target_coordinates,
                 value: if has_element_index || has_target_field { None } else { value.clone() },
                 word_read: assignment.word_read.and_then(|(signal, index)| {
                     Some(crate::lsp_ext::trace::WordRead {

@@ -25,7 +25,7 @@ pub(crate) type LspRouter = Router<GlobalState>;
 pub(crate) fn router() -> LspRouter {
     use lsp_types::{notification::*, request::*};
 
-    use crate::lsp_ext::trace::{TraceDrivers, TraceLoads};
+    use crate::lsp_ext::trace::{ConstraintTokens, InactiveBranches, MacroExpansions, TraceDrivers, TraceLoads};
 
     macro_rules! requests {
         ($router:ident; $($request:ty => $policy:expr, $handler:path;)*) => {
@@ -74,6 +74,9 @@ pub(crate) fn router() -> LspRouter {
         SelectionRangeRequest => RequestPolicy::WORKER, request::handle_selection_range;
         TraceDrivers => RequestPolicy::WORKER_NO_RETRY, request::handle_trace_drivers;
         TraceLoads => RequestPolicy::WORKER_NO_RETRY, request::handle_trace_loads;
+        MacroExpansions => RequestPolicy::WORKER_NO_RETRY, request::handle_macro_expansions;
+        InactiveBranches => RequestPolicy::WORKER_NO_RETRY, request::handle_inactive_branches;
+        ConstraintTokens => RequestPolicy::WORKER_NO_RETRY, request::handle_constraint_tokens;
     );
     notifications!(router;
         Cancel => notification::handle_cancel;

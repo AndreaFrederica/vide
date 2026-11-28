@@ -7,7 +7,11 @@ use base_db::{
     source_db::{SourceDb, SourceRootDb},
     source_root::{SourceRootId, SourceRootRole},
 };
-use preproc_expand::compilation_plan::CompilationPlan;
+use preproc_expand::{
+    compilation_plan::CompilationPlan,
+    macro_file::{macro_file_call_site, macro_files_for_file},
+    preproc::{ConstraintToken, agreed_inactive_ranges, constraint_tokens},
+};
 use triomphe::Arc;
 use utils::{
     cancellation::CancellationToken,
@@ -355,6 +359,46 @@ impl AnalysisSnapshot {
 
     pub fn hover(&self, position: FilePosition) -> Cancellable<Option<RangeInfo<Markup>>> {
         self.with_db(|db| hover::hover(db, position))
+    }
+
+    pub fn macro_expansions(
+        &self,
+        file_id: FileId,
+        range: TextRange,
+    ) -> Cancellable<Vec<RangeInfo<String>>> {
+        self.with_db(|db| {
+            macro_files_for_file(db, file_id)
+                .into_iter()
+                .filter_map(|file| {
+                    let call = macro_file_call_site(db, file)?;
+                    if call.call_file_id != file_id || !range.contains_range(call.call_range) {
+                        return None;
+                    }
+                    let expansion = db.macro_expansion(file);
+                    if expansion.err.is_some() {
+                        return None;
+                    }
+                    Some(RangeInfo::new(call.call_range, expansion.value.text.clone()))
+                })
+                .collect()
+        })
+    }
+
+    pub fn agreed_inactive_ranges(
+        &self,
+        file_id: FileId,
+        range: TextRange,
+    ) -> Cancellable<Option<Vec<TextRange>>> {
+        self.with_db(|db| agreed_inactive_ranges(db, file_id, range).ok().flatten())
+    }
+
+    pub fn constraint_tokens(
+        &self,
+        file_id: FileId,
+        range: TextRange,
+        name: &str,
+    ) -> Cancellable<Option<Vec<ConstraintToken>>> {
+        self.with_db(|db| constraint_tokens(db, file_id, range, name).ok().flatten())
     }
 
     pub fn inlay_hint(

@@ -1,6 +1,6 @@
 import type { CancellationToken } from 'vscode';
 import type { LanguageClient } from 'vscode-languageclient/node';
-import { CancellationTokenSource, RequestType, type Location, type TextDocumentPositionParams } from 'vscode-languageserver-protocol';
+import { CancellationTokenSource, RequestType, type Location, type Range, type TextDocumentPositionParams } from 'vscode-languageserver-protocol';
 
 export interface TraceParams extends TextDocumentPositionParams {
   options?: { module?: string; maxDepth?: number; maxSignals?: number; maxAssignments?: number; includeCompilation?: boolean };
@@ -63,6 +63,16 @@ type AssignmentValue =
   | { op: 'binary'; args: ['bitAnd' | 'bitOr' | 'bitXor' | 'and' | 'or' | 'equal' | 'notEqual' | 'caseEqual' | 'caseNotEqual' | 'caseItemEqual' | 'caseItemZ' | 'caseItemX' | 'less' | 'lessEqual' | 'greater' | 'greaterEqual' | 'add' | 'subtract', AssignmentValue, AssignmentValue] }
   | { op: 'conditional'; args: [AssignmentValue, AssignmentValue, AssignmentValue] };
 
+export interface MacroExpansionsParams {
+  textDocument: { uri: string };
+  range: Range;
+}
+
+export interface MacroExpansion {
+  range: Range;
+  text: string;
+}
+
 export interface VideAnalysisApi {
   readonly version: 1;
   readonly capabilities: { readonly staticTraceVersion?: 1 };
@@ -74,11 +84,18 @@ export interface VideAnalysisApi {
 
 export interface VideTraceProject extends Pick<VideAnalysisApi, 'traceDrivers' | 'traceLoads'> {
   readonly closed: boolean;
+  macroExpansions?: (params: MacroExpansionsParams, token?: CancellationToken) => Promise<MacroExpansion[]>;
+  inactiveBranches?: (params: MacroExpansionsParams, token?: CancellationToken) => Promise<Range[] | null>;
+  constraintTokens?: (params: MacroExpansionsParams & { name: string }, token?: CancellationToken) =>
+    Promise<{ text: string; source: Location }[] | null>;
   dispose(): void;
 }
 
 export const traceDrivers = new RequestType<TraceParams, TraceResult | null, void>('vide/traceDrivers');
 export const traceLoads = new RequestType<TraceParams, TraceResult | null, void>('vide/traceLoads');
+export const macroExpansions = new RequestType<MacroExpansionsParams, MacroExpansion[], void>('vide/macroExpansions');
+export const inactiveBranches = new RequestType<MacroExpansionsParams, Range[] | null, void>('vide/inactiveBranches');
+export const constraintTokens = new RequestType<MacroExpansionsParams & { name: string }, { text: string; source: Location }[] | null, void>('vide/constraintTokens');
 
 export async function runTraceRequest<T>(
   request: (token: CancellationToken) => Promise<T>,

@@ -1058,6 +1058,7 @@ namespace slang_sys::syntax::tree {
         std::unordered_map<uint32_t, std::string> call_names;
         std::unordered_map<uint32_t, TraceCallInfo> call_info;
         std::unordered_map<uint32_t, uint32_t> call_by_buffer;
+        std::vector<std::pair<size_t, slang::SourceLocation>> call_event_locations;
         std::vector<std::pair<std::pair<uint32_t, uint32_t>, uint32_t>> buffer_ranges;
         uint32_t next_definition = 1;
         for (auto* node : nodes) {
@@ -1149,6 +1150,7 @@ namespace slang_sys::syntax::tree {
                 event.has_macro_call_id = true;
                 event.macro_expansion_id = call_id;
                 event.has_macro_expansion_id = true;
+                call_event_locations.emplace_back(result.events.size(), usage.directive.location());
                 auto range = trace_range(node->sourceRange());
                 if (!range.has_range)
                     throw std::logic_error("Slang macro usage has no source range");
@@ -1218,6 +1220,25 @@ namespace slang_sys::syntax::tree {
         for (const auto& [buffers, call] : buffer_ranges) {
             for (uint32_t buffer_id = buffers.first; buffer_id < buffers.second; buffer_id++)
                 call_by_buffer.emplace(buffer_id, call);
+        }
+
+        // A forwarding macro can have no emitted tokens of its own. Record
+        // the parent of the usage directly from the directive's source buffer.
+        const auto& source_manager = tree.session->source_manager;
+        for (const auto& [index, location] : call_event_locations) {
+            if (!location.valid() || !source_manager.isMacroLoc(location))
+                continue;
+            auto& event = result.events[index];
+            auto range = empty_trace_range();
+            auto parent = find_call(source_manager, location, calls, call_by_buffer, call_info, range);
+            if (parent && parent->call_id == event.macro_call_id)
+                parent = find_parent_call(
+                    source_manager, location, event.macro_call_id, calls, call_by_buffer, call_info, range
+                );
+            if (parent && parent->call_id != event.macro_call_id) {
+                event.parent_macro_expansion_id = parent->expansion_id;
+                event.has_parent_macro_expansion_id = true;
+            }
         }
 
         for (auto include : tree.tree->getIncludeDirectives()) {

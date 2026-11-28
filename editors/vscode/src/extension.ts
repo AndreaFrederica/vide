@@ -1123,6 +1123,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<VideAn
       get closed() { return project.closed; },
       traceDrivers: project.traceDrivers,
       traceLoads: project.traceLoads,
+      macroExpansions: project.macroExpansions,
+      inactiveBranches: project.inactiveBranches,
+      constraintTokens: project.constraintTokens,
       dispose() {
         traceProjects.delete(project);
         project.dispose();

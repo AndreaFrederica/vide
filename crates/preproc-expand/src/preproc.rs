@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod conditionals;
+mod constraint_source;
 mod definitions;
 mod diagnostics;
 mod expansion;
@@ -45,7 +46,7 @@ pub(crate) fn predefine_name(predefine: &str) -> Option<SmolStr> {
 pub(crate) use self::helpers::mapping::definitions::map_macro_definition;
 use self::helpers::*;
 pub use self::{
-    conditionals::*, definitions::*, diagnostics::*, expansion::*, includes::*, reference_index::*,
+    conditionals::*, constraint_source::*, definitions::*, diagnostics::*, expansion::*, includes::*, reference_index::*,
     reference_queries::*, types::*,
 };
 

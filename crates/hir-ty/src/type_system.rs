@@ -4,7 +4,7 @@ use hir_def::{
     def_id::DefId,
     expr::{
         Expr, ExprId, UnaryOp,
-        data_ty::{BuiltinDataTy, Dimension, TypePathRecovery},
+        data_ty::{BuiltinDataTy, BuiltinDataTyId, Dimension, TypePathRecovery},
     },
     literal::Literal,
     module::ModuleKind,
@@ -121,6 +121,15 @@ impl<'db> TypeSystem<'db> {
     }
 
     pub fn literal_packed_range_of_def(&self, def: DefId) -> Option<[i32; 2]> {
+        let dimensions = self.literal_packed_dimensions_of_def(def)?;
+        match dimensions.as_slice() {
+            [] => Some([0, 0]),
+            [range] => Some(*range),
+            _ => None,
+        }
+    }
+
+    fn packed_vector_type_of_def(&self, def: DefId) -> Option<(BuiltinDataTyId, OwnerId)> {
         let declaration = def.declaration_origin(self.db).as_decl(self.db)?;
         let declarations = declaration.cont_id.data(self.db);
         if !declarations.declarator(declaration.value).dimensions.is_empty() {
@@ -134,30 +143,38 @@ impl<'db> TypeSystem<'db> {
         let Ty::Builtin(BuiltinTy::Data { id, container }) = ty else {
             return None;
         };
-        let BuiltinDataTy::Vector { dimensions, .. } = id.get() else {
-            return None;
-        };
-        match dimensions.as_slice() {
-            [] => Some([0, 0]),
-            [Some(Dimension::Range(left, right))] => {
-                let data = container.data(self.db);
-                let bound = |expr| {
-                    let (literal, negative) = match data.expr(expr) {
-                        Expr::Unary { op: UnaryOp::Neg, expr } => (data.expr(*expr), true),
-                        Expr::Unary { op: UnaryOp::Pos, expr } => (data.expr(*expr), false),
-                        literal => (literal, false),
-                    };
-                    let Expr::Literal(Literal::Int(value)) = literal else {
-                        return None;
-                    };
-                    let value: i64 = value.serialize(10).parse().ok()?;
-                    let value = if negative { value.checked_neg()? } else { value };
-                    value.try_into().ok()
-                };
-                Some([bound(*left)?, bound(*right)?])
-            }
+        matches!(id.get(), BuiltinDataTy::Vector { .. }).then(|| (id.clone(), *container))
+    }
+
+    pub fn packed_dimension_count_of_def(&self, def: DefId) -> Option<usize> {
+        let (id, _) = self.packed_vector_type_of_def(def)?;
+        match id.get() {
+            BuiltinDataTy::Vector { dimensions, .. } => Some(dimensions.len()),
             _ => None,
         }
+    }
+
+    pub fn literal_packed_dimensions_of_def(&self, def: DefId) -> Option<Vec<[i32; 2]>> {
+        let (id, container) = self.packed_vector_type_of_def(def)?;
+        let BuiltinDataTy::Vector { dimensions, .. } = id.get() else { return None };
+        let data = container.data(self.db);
+        let bound = |expr| {
+            let (literal, negative) = match data.expr(expr) {
+                Expr::Unary { op: UnaryOp::Neg, expr } => (data.expr(*expr), true),
+                Expr::Unary { op: UnaryOp::Pos, expr } => (data.expr(*expr), false),
+                literal => (literal, false),
+            };
+            let Expr::Literal(Literal::Int(value)) = literal else {
+                return None;
+            };
+            let value: i64 = value.serialize(10).parse().ok()?;
+            let value = if negative { value.checked_neg()? } else { value };
+            i32::try_from(value).ok()
+        };
+        dimensions.iter().map(|dimension| {
+            let Some(Dimension::Range(left, right)) = dimension else { return None };
+            Some([bound(*left)?, bound(*right)?])
+        }).collect()
     }
 
     pub fn enum_member_packed_shape(&self, def: DefId) -> Option<(u64, bool)> {

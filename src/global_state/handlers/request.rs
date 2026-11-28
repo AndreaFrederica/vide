@@ -32,4 +32,4 @@ pub(crate) use semantic_tokens::{
 pub(crate) use symbols::{
     handle_document_symbol, handle_folding_ranges, handle_selection_range, handle_workspace_symbol,
 };
-pub(crate) use trace::{handle_trace_drivers, handle_trace_loads};
+pub(crate) use trace::{handle_constraint_tokens, handle_inactive_branches, handle_macro_expansions, handle_trace_drivers, handle_trace_loads};

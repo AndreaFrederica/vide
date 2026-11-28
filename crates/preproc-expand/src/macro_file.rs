@@ -580,7 +580,7 @@ impl TraceIndex {
             // A token belongs to its own expansion and every ancestor
             // expansion, mirroring `token_belongs_to_expansion`.
             let mut current = expansion;
-            loop {
+            for _ in 0..=parents.len() {
                 first_by_expansion.entry(current).or_insert(index);
                 last_by_expansion.insert(current, index);
                 match parents.get(&current) {
@@ -599,7 +599,7 @@ impl TraceIndex {
 
     /// Emitted-token range of one macro expansion, or `None` when the call has
     /// no recorded expansion. Zero-token expansions yield an empty range.
-    pub(crate) fn emitted_range_for_call(
+    pub fn emitted_range_for_call(
         &self,
         trace_call: TraceMacroCallId,
     ) -> Option<SourceEmittedTokenRange> {
@@ -627,11 +627,14 @@ pub(crate) fn trace_index_query(
     }
 }
 
-/// Parent-expansion links. Slang records them on each emitted token's origin
-/// (the expansion chain of the token), not on the usage events, so the map is
-/// built from token origins.
+/// Parent-expansion links from macro usages and emitted token origins.
 fn expansion_parents(trace: &Trace) -> BTreeMap<MacroExpansionId, MacroExpansionId> {
     let mut parents = BTreeMap::new();
+    for event in &trace.events {
+        if let (Some(expansion), Some(parent)) = (event.macro_expansion_id, event.parent_macro_expansion_id) {
+            parents.insert(expansion, parent);
+        }
+    }
     for token in &trace.emitted_tokens {
         if let (Some(expansion), Some(parent)) =
             (token_origin_expansion(&token.origin), token_origin_parent_expansion(&token.origin))

@@ -13,7 +13,7 @@ import {
   ResponseError,
   type RequestType,
 } from 'vscode-languageserver-protocol/node';
-import { runTraceRequest, traceDrivers, traceLoads, type TraceParams, type TraceResult, type VideTraceProject } from './analysisApi';
+import { constraintTokens, inactiveBranches, macroExpansions, runTraceRequest, traceDrivers, traceLoads, type VideTraceProject } from './analysisApi';
 
 export async function openTraceProject(
   input: { manifest: string } | { manifestPath: string },
@@ -71,6 +71,9 @@ export async function openTraceProject(
   connection.onClose(dispose);
   connection.listen();
 
+  let supportsMacroExpansions = false;
+  let supportsInactiveBranches = false;
+  let supportsConstraintTokens = false;
   async function initialize() {
     const uri = pathToFileURL(root).href;
     const initial = await connection.sendRequest(InitializeRequest.type, {
@@ -82,6 +85,9 @@ export async function openTraceProject(
     if (initial.capabilities.experimental?.videTrace?.orderedProjectSources !== true) {
       throw new Error('The VIDE language server needs ordered trace project support.');
     }
+    supportsMacroExpansions = initial.capabilities.experimental?.videTrace?.macroExpansions === true;
+    supportsInactiveBranches = initial.capabilities.experimental?.videTrace?.inactiveBranches === true;
+    supportsConstraintTokens = initial.capabilities.experimental?.videTrace?.constraintTokens === true;
     await connection.sendNotification(InitializedNotification.type, {});
     await ready;
   }
@@ -101,9 +107,9 @@ export async function openTraceProject(
     clearTimeout(timer);
   }
 
-  async function trace(
-    method: RequestType<TraceParams, TraceResult | null, void>,
-    params: TraceParams,
+  async function trace<P, R>(
+    method: RequestType<P, R, void>,
+    params: P,
     token?: vscode.CancellationToken,
   ) {
     if (closed) throw new Error('VIDE trace project is closed.');
@@ -127,5 +133,8 @@ export async function openTraceProject(
     dispose,
     traceDrivers: (params, token) => trace(traceDrivers, params, token),
     traceLoads: (params, token) => trace(traceLoads, params, token),
+    ...(supportsMacroExpansions ? { macroExpansions: (params, token) => trace(macroExpansions, params, token) } : {}),
+    ...(supportsInactiveBranches ? { inactiveBranches: (params, token) => trace(inactiveBranches, params, token) } : {}),
+    ...(supportsConstraintTokens ? { constraintTokens: (params, token) => trace(constraintTokens, params, token) } : {}),
   };
 }
