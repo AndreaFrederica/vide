@@ -382,6 +382,8 @@ pub(crate) struct Input {
     pub signal: usize,
     pub kind: String,
     pub edge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_qualifier: Option<Option<ide::assignment_trace::GuardExpression<usize>>>,
     pub location: Location,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hierarchical: bool,

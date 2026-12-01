@@ -238,6 +238,9 @@ fn trace(
                         signal: ids[&input.signal],
                         kind: kind.into(),
                         edge: edge.map(str::to_owned),
+                        trigger_qualifier: input.trigger_qualifier.map(|expression| {
+                            expression.try_map(&|def| ids.get(&def).copied())
+                        }),
                         location: to_proto::location(&snap, input.location)?,
                         hierarchical: input.hierarchical,
                         hierarchical_path: input.hierarchical_path,

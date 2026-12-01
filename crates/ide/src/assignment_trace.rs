@@ -74,6 +74,7 @@ pub enum TriggerEdge {
 pub struct AssignmentInput {
     pub signal: DefId,
     pub kind: AssignmentInputKind,
+    pub trigger_qualifier: Option<GuardExpression<DefId>>,
     pub location: FileRange,
     pub hierarchical: bool,
     pub hierarchical_path: Option<Vec<String>>,
@@ -386,7 +387,7 @@ pub struct CaseEntry {
     pub local_capture_if_predicates: Vec<FileRange>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args", rename_all = "camelCase")]
 pub enum GuardExpression<T> {
     Signal(T),
@@ -3707,12 +3708,17 @@ fn collect_trigger_inputs(
             expression = inner.expression();
         }
         let simple_signal = matches!(expression, ast::Expression::Name(ast::Name::IdentifierName(_)));
+        let iff = signal_event.iff_clause();
+        let qualifier = iff.as_ref().and_then(|iff| lower_guard(db, bindings, file_id, iff.expr(), 0));
         let resolved = relation.inputs.len() == input_count + 1
             && simple_signal
-            && signal_event.iff_clause().is_none();
+            && (iff.is_none() || qualifier.is_some());
+        if resolved {
+            relation.inputs[input_count].trigger_qualifier = qualifier;
+        }
         relation.trigger_resolved = Some(relation.trigger_resolved.unwrap_or(true) && resolved);
-        if let Some(iff) = signal_event.iff_clause() {
-            relation.has_unresolved_operands = true;
+        if let Some(iff) = iff {
+            relation.has_unresolved_operands |= !resolved;
             collect_operands(
                 db, bindings,
                 file_id,
@@ -3848,7 +3854,7 @@ fn collect_operands(
                 }
                 if category.contains(ReferenceCategory::READ) {
                     relation.inputs.push(AssignmentInput {
-                        signal, kind, location, hierarchical: true, hierarchical_path: None,
+                        signal, kind, trigger_qualifier: None, location, hierarchical: true, hierarchical_path: None,
                         hierarchical_indices: Vec::new(),
                         interface_operand: Some(operand),
                     });
@@ -3914,6 +3920,7 @@ fn collect_operands(
             relation.inputs.push(AssignmentInput {
                 signal,
                 kind,
+                trigger_qualifier: None,
                 location,
                 hierarchical,
                 hierarchical_path,
@@ -4054,6 +4061,7 @@ fn collect_subroutine_reads(
             reads.insert((signal, location)).then_some(AssignmentInput {
                 signal,
                 kind,
+                trigger_qualifier: None,
                 location,
                 hierarchical: false,
                 hierarchical_path: None,
