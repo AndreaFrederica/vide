@@ -7,7 +7,7 @@ use hir_def::{
     expr::{BinaryOp, Expr, ExprId, UnaryOp, declarator::{DeclId, DeclaratorParent}},
     literal::Literal, module::{ModuleKind, port::{PortDirection, PortHeader, Ports}},
     subroutine::{SubroutineKind, SubroutinePortDir, SubroutinePortId}, symbol::DefOriginLoc,
-    ty::NetKind,
+    ty::{DriveStrength, NetKind, Strength, lower_drive_strength},
 };
 use hir_semantics::semantics::{Semantics, SemanticsImpl};
 use hir_ty::TypeSystem;
@@ -15,7 +15,7 @@ use preproc_expand::compilation_plan::source_buffer_path;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use syntax::{
-    SyntaxElement, SyntaxKind, SyntaxNode, SyntaxTokenWithParent, TokenKind, WalkEvent,
+    SyntaxElement, SyntaxKind, SyntaxNode, SyntaxNodeExt, SyntaxTokenWithParent, TokenKind, WalkEvent,
     ast::{self, AstNode},
     has_name::HasName,
     has_text_range::HasTextRange,
@@ -129,6 +129,9 @@ pub struct AssignmentRelation {
     pub has_unresolved_operands: bool,
     pub trigger_resolved: Option<bool>,
     pub delay_free_continuous: bool,
+    pub continuous_drive_strength: Option<[u8; 2]>,
+    pub continuous_delay_fs: Option<[u64; 3]>,
+    pub continuous_variable_delay: Option<(DefId, u64)>,
     pub initialization_at_start: bool,
     pub unresolved_control_only: bool,
     unresolved_effects: Vec<TraceLimit>,
@@ -476,6 +479,7 @@ pub struct TraceSignal {
     pub name: String,
     pub declaration: Option<FileRange>,
     pub signed: Option<bool>,
+    pub plain_resolved_net: bool,
     pub packed_range: Option<[i32; 2]>,
     pub packed_dimensions: Option<Vec<[i32; 2]>>,
     pub packed_dimension_count: Option<usize>,
@@ -965,6 +969,7 @@ fn trace_signal(db: &dyn WorkspaceSymbolIndexDb, def: DefId) -> TraceSignal {
     TraceSignal {
         def,
         signed: TypeSystem::new(db).packed_signedness_of_def(def),
+        plain_resolved_net: undelayed_continuous_target(db, def, true),
         packed_range: TypeSystem::new(db).literal_packed_range_of_def(def),
         packed_dimensions,
         packed_dimension_count,
@@ -1522,6 +1527,9 @@ fn index_task_inputs(
             has_unresolved_operands: false,
             trigger_resolved: None,
             delay_free_continuous: false,
+            continuous_drive_strength: None,
+            continuous_delay_fs: None,
+            continuous_variable_delay: None,
             initialization_at_start: false,
             unresolved_control_only: false,
             unresolved_effects: Vec::new(),
@@ -1558,29 +1566,158 @@ fn registered_system_call(db: &dyn WorkspaceSymbolIndexDb, file_id: FileId, name
         .is_some_and(|inputs| inputs.external_system_calls.iter().any(|call| call == name))
 }
 
-fn plain_undelayed_continuous_target(db: &dyn WorkspaceSymbolIndexDb, target: DefId) -> bool {
+fn undelayed_continuous_target(
+    db: &dyn WorkspaceSymbolIndexDb,
+    target: DefId,
+    resolved_net_only: bool,
+) -> bool {
     let DefOriginLoc::Decl(decl) = target.declaration_origin(db).loc(db) else {
         return false;
     };
     let body = decl.cont_id.data(db);
+    let net_kind = |kind| matches!(kind, NetKind::Wire | NetKind::Tri)
+        || (!resolved_net_only && kind == NetKind::Uwire);
     match body.declarator(decl.value).parent {
         DeclaratorParent::DeclarationId(parent) => match body.declaration(parent) {
             Declaration::NetDecl(net) => {
                 net.delay.is_none()
                     && net.strength.is_none()
-                    && matches!(net.net_kind, Some(NetKind::Wire | NetKind::Tri | NetKind::Uwire))
+                    && net.net_kind.is_some_and(net_kind)
             }
             Declaration::DataDecl(data) => {
-                !data.const_kw && TypeSystem::new(db).packed_signedness_of_def(target).is_some()
+                !resolved_net_only && !data.const_kw
+                    && TypeSystem::new(db).packed_signedness_of_def(target).is_some()
             }
             _ => false,
         },
         DeclaratorParent::PortDeclId(port) if matches!(&body.ports, Ports::Ansi(_)) => matches!(
             &body.ports.get(port).header,
-            PortHeader::Net { dir: PortDirection::Output, net_ty }
-                if matches!(net_ty.kind, NetKind::Wire | NetKind::Tri | NetKind::Uwire)
+            PortHeader::Net { dir: PortDirection::Output | PortDirection::Inout, net_ty }
+                if net_kind(net_ty.kind)
         ),
         _ => false,
+    }
+}
+
+fn drive_strength_rank(strength: Strength) -> u8 {
+    match strength {
+        Strength::Highz => 0,
+        Strength::Weak => 1,
+        Strength::Pull => 2,
+        Strength::Strong => 3,
+        Strength::Supply => 4,
+    }
+}
+
+fn time_unit_fs(unit: syntax::value::TimeUnit) -> u64 {
+    use syntax::value::TimeUnit::*;
+    match unit {
+        Seconds => 1_000_000_000_000_000,
+        Milliseconds => 1_000_000_000_000,
+        Microseconds => 1_000_000_000,
+        Nanoseconds => 1_000_000,
+        Picoseconds => 1_000,
+        Femtoseconds => 1,
+    }
+}
+
+fn scale_token_fs(token: syntax::SyntaxToken<'_>) -> Option<u64> {
+    let magnitude = token.real()?;
+    if !matches!(magnitude, 1.0 | 10.0 | 100.0) {
+        return None;
+    }
+    Some(time_unit_fs(token.time_unit()?) * magnitude as u64)
+}
+
+fn assignment_timescale(node: SyntaxNode<'_>) -> Option<(u64, u64)> {
+    let module = syntax::SyntaxAncestors::start_from(node).find_map(ast::ModuleDeclaration::cast)?;
+    let first = module.syntax().first_token()?.tok.range()?;
+    let mut directive = None;
+    for token in module.syntax().find_root().tokens() {
+        for node in token.tok.trivias().filter_map(|trivia| trivia.syntax()) {
+            match node.kind() {
+                SyntaxKind::TIME_SCALE_DIRECTIVE => {
+                    let unit = node.child_token(1).and_then(scale_token_fs);
+                    let precision = node.child_token(3).and_then(scale_token_fs);
+                    directive = unit.zip(precision);
+                }
+                SyntaxKind::RESET_ALL_DIRECTIVE => directive = None,
+                _ => {}
+            }
+        }
+        if token.tok.range() == Some(first) {
+            break;
+        }
+    }
+    let (mut unit, mut precision) = directive.map_or((None, None), |(unit, precision)| {
+        (Some(unit), Some(precision))
+    });
+    for member in module.members().children() {
+        let ast::Member::TimeUnitsDeclaration(declaration) = member else { continue };
+        match declaration.keyword()?.kind() {
+            TokenKind::TIME_UNIT_KEYWORD => {
+                unit = declaration.time().and_then(scale_token_fs);
+                if let Some(divider) = declaration.divider() {
+                    precision = divider.value().and_then(scale_token_fs);
+                }
+            }
+            TokenKind::TIME_PRECISION_KEYWORD => precision = declaration.time().and_then(scale_token_fs),
+            _ => {}
+        }
+    }
+    let (unit, precision) = (unit?, precision?);
+    (precision <= unit).then_some((unit, precision))
+}
+
+fn literal_delay_fs(expression: ast::Expression<'_>, unit: u64, precision: u64) -> Option<u64> {
+    if !matches!(expression.syntax().kind(), SyntaxKind::INTEGER_LITERAL_EXPRESSION
+        | SyntaxKind::REAL_LITERAL_EXPRESSION | SyntaxKind::TIME_LITERAL_EXPRESSION)
+    {
+        return None;
+    }
+    let token = expression.syntax().child_token(0)?;
+    let raw = token.raw_text();
+    let (number, unit) = match token.kind() {
+        TokenKind::INTEGER_LITERAL | TokenKind::REAL_LITERAL => (raw.as_str(), unit),
+        TokenKind::TIME_LITERAL => {
+            let time_unit = token.time_unit()?;
+            (raw.strip_suffix(&time_unit.to_string())?, time_unit_fs(time_unit))
+        }
+        _ => return None,
+    };
+    let number = number.replace('_', "");
+    let (integer, fraction) = number.split_once('.').unwrap_or((&number, ""));
+    let denominator = 10u128.checked_pow(fraction.len().try_into().ok()?)?;
+    let integer: u128 = integer.parse().ok()?;
+    let fraction: u128 = if fraction.is_empty() { 0 } else { fraction.parse().ok()? };
+    let numerator = integer.checked_mul(denominator)?.checked_add(fraction)?
+        .checked_mul(u128::from(unit))?;
+    let divisor = denominator.checked_mul(u128::from(precision))?;
+    let ticks = numerator.checked_add(divisor / 2)? / divisor;
+    ticks.checked_mul(u128::from(precision))?.try_into().ok()
+}
+
+fn continuous_delay_fs(delay: ast::TimingControl<'_>) -> Option<[u64; 3]> {
+    let (unit, precision) = assignment_timescale(delay.syntax())?;
+    let read = |expression| literal_delay_fs(expression, unit, precision);
+    match delay {
+        ast::TimingControl::Delay(delay) if delay.syntax().kind() == SyntaxKind::DELAY_CONTROL => {
+            let value = read(delay.delay_value())?;
+            Some([value; 3])
+        }
+        ast::TimingControl::Delay3(delay) => {
+            let rise = read(delay.delay_1())?;
+            let fall = match delay.delay_2() {
+                Some(expression) => read(expression)?,
+                None => rise,
+            };
+            let release = match delay.delay_3() {
+                Some(expression) => read(expression)?,
+                None => rise.min(fall),
+            };
+            Some([rise, fall, release])
+        }
+        _ => None,
     }
 }
 
@@ -1672,7 +1809,10 @@ fn initializer_relation(
         trigger_resolved: None,
         delay_free_continuous: ast::NetDeclaration::cast(parent)
             .is_some_and(|net| net.delay().is_none() && net.strength().is_none())
-            && plain_undelayed_continuous_target(db, target),
+            && undelayed_continuous_target(db, target, false),
+        continuous_drive_strength: None,
+        continuous_delay_fs: None,
+        continuous_variable_delay: None,
         initialization_at_start: declaration_initializes_at_start(parent),
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -1923,6 +2063,9 @@ fn assignment_relation(
         has_unresolved_operands: false,
         trigger_resolved: None,
         delay_free_continuous: false,
+        continuous_drive_strength: None,
+        continuous_delay_fs: None,
+        continuous_variable_delay: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -1952,9 +2095,56 @@ fn assignment_relation(
     {
         return None;
     }
-    relation.delay_free_continuous = ast::ContinuousAssign::cast(parent)
-        .is_some_and(|assign| assign.delay().is_none() && assign.strength().is_none())
-        && matches!(relation.targets.as_slice(), [target] if plain_undelayed_continuous_target(db, *target));
+    if let Some(assign) = ast::ContinuousAssign::cast(parent)
+        && let [target] = relation.targets.as_slice()
+    {
+        if let Some(strength) = assign.strength() {
+            if undelayed_continuous_target(db, *target, true)
+                && let DriveStrength(Some(zero), Some(one)) = lower_drive_strength(strength)
+            {
+                relation.continuous_delay_fs = assign.delay().and_then(continuous_delay_fs);
+                if assign.delay().is_none() || relation.continuous_delay_fs.is_some() {
+                    relation.continuous_drive_strength =
+                        Some([drive_strength_rank(zero), drive_strength_rank(one)]);
+                }
+            }
+        } else if let Some(delay) = assign.delay() {
+            if undelayed_continuous_target(db, *target, true) {
+                relation.continuous_delay_fs = continuous_delay_fs(delay);
+                if relation.continuous_delay_fs.is_none() {
+                    let expression = match delay {
+                        ast::TimingControl::Delay(delay)
+                            if delay.syntax().kind() == SyntaxKind::DELAY_CONTROL =>
+                            Some(delay.delay_value()),
+                        ast::TimingControl::Delay3(delay)
+                            if delay.delay_2().is_none() && delay.delay_3().is_none() =>
+                            Some(delay.delay_1()),
+                        _ => None,
+                    };
+                    if let Some(expression) = expression
+                        && let Some(AssignmentValue::Signal(signal)) =
+                            lower_value(db, bindings, file_id, expression)
+                        && let Some((unit, _)) = assignment_timescale(delay.syntax())
+                        && let Some((file_id, range)) = expression.syntax().text_range()
+                            .and_then(|range| resolve_source_range(db, file_id.into(), range))
+                    {
+                        relation.continuous_variable_delay = Some((signal, unit));
+                        relation.inputs.push(AssignmentInput {
+                            signal,
+                            kind: AssignmentInputKind::Control,
+                            location: FileRange { file_id, range },
+                            hierarchical: false,
+                            hierarchical_path: None,
+                            hierarchical_indices: Vec::new(),
+                            interface_operand: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            relation.delay_free_continuous = undelayed_continuous_target(db, *target, false);
+        }
+    }
     if access::assignment_operator(binary) == Some(ReferenceCategory::WRITE) {
         match lower_value(db, bindings, file_id, binary.left()) {
             Some(AssignmentValue::Signal(target) | AssignmentValue::ScopedSignal(target, _))
@@ -2139,6 +2329,9 @@ fn unresolved_effect_relation(
         has_unresolved_operands: true,
         trigger_resolved: None,
         delay_free_continuous: false,
+        continuous_drive_strength: None,
+        continuous_delay_fs: None,
+        continuous_variable_delay: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -4404,7 +4597,11 @@ module top(input logic a,
     output tri /*marker:output_delayed*/delayed_port,
     output uwire /*marker:output_strength*/strength_port,
     output logic /*marker:output_variable*/variable_out,
-    output wand /*marker:output_wired_and*/wired_and
+    output wand /*marker:output_wired_and*/wired_and,
+    inout tri /*marker:inout_net*/inout_net,
+    inout tri /*marker:inout_delayed*/inout_delayed,
+    inout wire /*marker:inout_strength*/inout_strength,
+    inout wand /*marker:inout_wired_and*/inout_wired_and
 );
     wire /*marker:initializer*/copied = a;
     wire /*marker:direct*/direct_out;
@@ -4422,6 +4619,10 @@ module top(input logic a,
     assign (strong0, weak1) strength_port = a;
     assign variable_out = a;
     assign wired_and = a;
+    assign inout_net = a ? 1'b1 : 1'bz;
+    assign #2 inout_delayed = a ? 1'b1 : 1'bz;
+    assign (weak1, strong0) inout_strength = a ? 1'b1 : 1'bz;
+    assign inout_wired_and = a ? 1'b1 : 1'bz;
 endmodule
 "#,
             "/continuous.sv",
@@ -4432,6 +4633,8 @@ endmodule
             ("local_variable", true), ("delayed_variable", false),
             ("output_net", true), ("output_delayed", false), ("output_strength", false),
             ("output_variable", false), ("output_wired_and", false),
+            ("inout_net", true), ("inout_delayed", false),
+            ("inout_strength", false), ("inout_wired_and", false),
         ] {
             let trace = snapshot
                 .trace_file_assignments(
@@ -4443,6 +4646,12 @@ endmodule
                 .unwrap();
             assert_eq!(trace.assignments.len(), 1, "{marker}");
             assert_eq!(trace.assignments[0].delay_free_continuous, expected, "{marker}");
+            let strength = (marker == "inout_strength").then_some([3, 1]);
+            assert_eq!(trace.assignments[0].continuous_drive_strength, strength, "{marker}");
+            if marker.starts_with("inout_") {
+                let signal = trace.signals.iter().find(|signal| signal.def == trace.root).unwrap();
+                assert_eq!(signal.plain_resolved_net, marker != "inout_wired_and", "{marker}");
+            }
         }
     }
 

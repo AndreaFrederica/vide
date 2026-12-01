@@ -168,6 +168,8 @@ pub(crate) struct Signal {
     pub has_more_hierarchical_modules: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed: Option<bool>,
+    #[serde(rename = "plainResolvedNet", default, skip_serializing_if = "Option::is_none")]
+    pub plain_resolved_net: Option<bool>,
     #[serde(rename = "packedRange", default, skip_serializing_if = "Option::is_none")]
     pub packed_range: Option<[i32; 2]>,
     #[serde(rename = "packedDimensions", default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +255,12 @@ pub(crate) struct Assignment {
     pub latch_process: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delay_free_continuous: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuous_drive_strength: Option<[u8; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuous_delay_fs: Option<[String; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuous_variable_delay: Option<(usize, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initialization_at_start: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

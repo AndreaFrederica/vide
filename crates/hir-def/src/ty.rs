@@ -113,10 +113,20 @@ pub(crate) fn lower_strength(strength: SyntaxToken) -> Option<Strength> {
     Some(strength)
 }
 
-pub(crate) fn lower_drive_strength(strength: ast::DriveStrength) -> DriveStrength {
-    let strength0 = strength.strength_0().and_then(lower_strength);
-    let strength1 = strength.strength_1().and_then(lower_strength);
-    DriveStrength(strength0, strength1)
+pub fn lower_drive_strength(strength: ast::DriveStrength) -> DriveStrength {
+    let mut rails = [None, None];
+    for token in [strength.strength_0(), strength.strength_1()].into_iter().flatten() {
+        let rail = match token.kind() {
+            TokenKind::SUPPLY_0_KEYWORD | TokenKind::STRONG_0_KEYWORD | TokenKind::PULL_0_KEYWORD
+            | TokenKind::WEAK_0_KEYWORD | TokenKind::HIGH_Z0_KEYWORD => 0,
+            TokenKind::SUPPLY_1_KEYWORD | TokenKind::STRONG_1_KEYWORD | TokenKind::PULL_1_KEYWORD
+            | TokenKind::WEAK_1_KEYWORD | TokenKind::HIGH_Z1_KEYWORD => 1,
+            _ => continue,
+        };
+        rails[rail] = lower_strength(token);
+    }
+    let [zero, one] = rails;
+    DriveStrength(zero, one)
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Hash)]

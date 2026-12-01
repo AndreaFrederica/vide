@@ -189,6 +189,7 @@ fn trace(
                 has_more_hierarchical_modules: more_modules.then_some(true),
                 signed: signal.signed,
                 packed_range: signal.packed_range,
+                plain_resolved_net: signal.plain_resolved_net.then_some(true),
                 packed_dimensions: signal.packed_dimensions,
                 packed_dimension_count: signal.packed_dimension_count,
                 packed_struct,
@@ -404,6 +405,10 @@ fn trace(
                 trigger_resolved: assignment.trigger_resolved,
                 latch_process: assignment.latch_process.then_some(true),
                 delay_free_continuous: assignment.delay_free_continuous.then_some(true),
+                continuous_drive_strength: assignment.continuous_drive_strength,
+                continuous_delay_fs: assignment.continuous_delay_fs.map(|delays| delays.map(|delay| delay.to_string())),
+                continuous_variable_delay: assignment.continuous_variable_delay
+                    .and_then(|(signal, unit)| Some((ids.get(&signal).copied()?, unit.to_string()))),
                 initialization_at_start: assignment.initialization_at_start.then_some(true),
                 unresolved_control_only: (assignment.unresolved_control_only && value.is_some())
                     .then_some(true),
