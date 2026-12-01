@@ -132,6 +132,8 @@ pub struct AssignmentRelation {
     pub continuous_drive_strength: Option<[u8; 2]>,
     pub continuous_delay_fs: Option<[u64; 3]>,
     pub continuous_variable_delay: Option<(DefId, u64)>,
+    pub continuous_delay_expression: Option<(AssignmentValue<DefId>, u64)>,
+    pub continuous_delay_tuple: Option<(Vec<AssignmentValue<DefId>>, u64)>,
     pub initialization_at_start: bool,
     pub unresolved_control_only: bool,
     unresolved_effects: Vec<TraceLimit>,
@@ -1530,6 +1532,8 @@ fn index_task_inputs(
             continuous_drive_strength: None,
             continuous_delay_fs: None,
             continuous_variable_delay: None,
+            continuous_delay_expression: None,
+            continuous_delay_tuple: None,
             initialization_at_start: false,
             unresolved_control_only: false,
             unresolved_effects: Vec::new(),
@@ -1813,6 +1817,8 @@ fn initializer_relation(
         continuous_drive_strength: None,
         continuous_delay_fs: None,
         continuous_variable_delay: None,
+        continuous_delay_expression: None,
+        continuous_delay_tuple: None,
         initialization_at_start: declaration_initializes_at_start(parent),
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -2066,6 +2072,8 @@ fn assignment_relation(
         continuous_drive_strength: None,
         continuous_delay_fs: None,
         continuous_variable_delay: None,
+        continuous_delay_expression: None,
+        continuous_delay_tuple: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -2112,6 +2120,24 @@ fn assignment_relation(
             if undelayed_continuous_target(db, *target, true) {
                 relation.continuous_delay_fs = continuous_delay_fs(delay);
                 if relation.continuous_delay_fs.is_none() {
+                    if let ast::TimingControl::Delay3(tuple) = delay
+                        && let Some(fall) = tuple.delay_2()
+                        && let Some((unit, _)) = assignment_timescale(delay.syntax())
+                    {
+                        let expressions = [Some(tuple.delay_1()), Some(fall), tuple.delay_3()];
+                        let values = expressions.iter().flatten().map(|expression| {
+                            lower_value(db, bindings, file_id, *expression)
+                        }).collect::<Option<Vec<_>>>();
+                        if let Some(values) = values {
+                            relation.continuous_delay_tuple = Some((values, unit));
+                            for expression in expressions.into_iter().flatten() {
+                                collect_operands(
+                                    db, bindings, file_id, expression.syntax(),
+                                    AssignmentInputKind::Control, false, &mut relation,
+                                );
+                            }
+                        }
+                    }
                     let expression = match delay {
                         ast::TimingControl::Delay(delay)
                             if delay.syntax().kind() == SyntaxKind::DELAY_CONTROL =>
@@ -2122,22 +2148,18 @@ fn assignment_relation(
                         _ => None,
                     };
                     if let Some(expression) = expression
-                        && let Some(AssignmentValue::Signal(signal)) =
-                            lower_value(db, bindings, file_id, expression)
+                        && let Some(value) = lower_value(db, bindings, file_id, expression)
                         && let Some((unit, _)) = assignment_timescale(delay.syntax())
-                        && let Some((file_id, range)) = expression.syntax().text_range()
-                            .and_then(|range| resolve_source_range(db, file_id.into(), range))
                     {
-                        relation.continuous_variable_delay = Some((signal, unit));
-                        relation.inputs.push(AssignmentInput {
-                            signal,
-                            kind: AssignmentInputKind::Control,
-                            location: FileRange { file_id, range },
-                            hierarchical: false,
-                            hierarchical_path: None,
-                            hierarchical_indices: Vec::new(),
-                            interface_operand: None,
-                        });
+                        if let AssignmentValue::Signal(signal) = value {
+                            relation.continuous_variable_delay = Some((signal, unit));
+                        } else {
+                            relation.continuous_delay_expression = Some((value, unit));
+                        }
+                        collect_operands(
+                            db, bindings, file_id, expression.syntax(),
+                            AssignmentInputKind::Control, false, &mut relation,
+                        );
                     }
                 }
             }
@@ -2332,6 +2354,8 @@ fn unresolved_effect_relation(
         continuous_drive_strength: None,
         continuous_delay_fs: None,
         continuous_variable_delay: None,
+        continuous_delay_expression: None,
+        continuous_delay_tuple: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),

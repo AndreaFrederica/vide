@@ -409,6 +409,14 @@ fn trace(
                 continuous_delay_fs: assignment.continuous_delay_fs.map(|delays| delays.map(|delay| delay.to_string())),
                 continuous_variable_delay: assignment.continuous_variable_delay
                     .and_then(|(signal, unit)| Some((ids.get(&signal).copied()?, unit.to_string()))),
+                continuous_delay_expression: assignment.continuous_delay_expression
+                    .and_then(|(value, unit)| Some((value.try_map(&|def| ids.get(&def).copied())?, unit.to_string()))),
+                continuous_delay_tuple: assignment.continuous_delay_tuple.and_then(|(values, unit)| {
+                    let values = values.into_iter().map(|value| {
+                        value.try_map(&|def| ids.get(&def).copied())
+                    }).collect::<Option<Vec<_>>>()?;
+                    Some((values, unit.to_string()))
+                }),
                 initialization_at_start: assignment.initialization_at_start.then_some(true),
                 unresolved_control_only: (assignment.unresolved_control_only && value.is_some())
                     .then_some(true),
