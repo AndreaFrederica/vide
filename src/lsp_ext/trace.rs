@@ -254,6 +254,8 @@ pub(crate) struct Assignment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latch_process: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub implicit_sensitivity_process: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delay_free_continuous: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuous_drive_strength: Option<[u8; 2]>,

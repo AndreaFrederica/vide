@@ -407,6 +407,7 @@ fn trace(
                 has_unresolved_operands: assignment.has_unresolved_operands,
                 trigger_resolved: assignment.trigger_resolved,
                 latch_process: assignment.latch_process.then_some(true),
+                implicit_sensitivity_process: assignment.implicit_sensitivity_process.then_some(true),
                 delay_free_continuous: assignment.delay_free_continuous.then_some(true),
                 continuous_drive_strength: assignment.continuous_drive_strength,
                 continuous_delay_fs: assignment.continuous_delay_fs.map(|delays| delays.map(|delay| delay.to_string())),

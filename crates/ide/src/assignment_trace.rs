@@ -109,6 +109,7 @@ pub struct AssignmentRelation {
     pub process: Option<FileRange>,
     pub macro_operator: Option<MacroOperator>,
     pub latch_process: bool,
+    pub implicit_sensitivity_process: bool,
     pub targets: Vec<DefId>,
     pub hierarchical_targets: Vec<HierarchicalTarget>,
     pub inputs: Vec<AssignmentInput>,
@@ -1509,6 +1510,7 @@ fn index_task_inputs(
             process: None,
             macro_operator: None,
             latch_process: false,
+            implicit_sensitivity_process: false,
             targets: vec![target],
             hierarchical_targets: Vec::new(),
             inputs: Vec::new(),
@@ -1792,6 +1794,7 @@ fn initializer_relation(
         process: None,
         macro_operator: None,
         latch_process: false,
+        implicit_sensitivity_process: false,
         targets: vec![target],
         hierarchical_targets: Vec::new(),
         inputs: Vec::new(),
@@ -2049,6 +2052,7 @@ fn assignment_relation(
         process: None,
         macro_operator: macro_operator(db, location_file, range, binary),
         latch_process: false,
+        implicit_sensitivity_process: false,
         targets: Vec::new(),
         hierarchical_targets: Vec::new(),
         inputs: Vec::new(),
@@ -2331,6 +2335,7 @@ fn unresolved_effect_relation(
         process: None,
         macro_operator: None,
         latch_process: false,
+        implicit_sensitivity_process: false,
         targets: Vec::new(),
         hierarchical_targets: Vec::new(),
         inputs: Vec::new(),
@@ -3017,6 +3022,11 @@ fn collect_enclosing_controls(
                 | SyntaxKind::ALWAYS_LATCH_BLOCK
         ) {
             relation.latch_process = ancestor.kind() == SyntaxKind::ALWAYS_LATCH_BLOCK;
+            relation.implicit_sensitivity_process = ancestor.kind() == SyntaxKind::ALWAYS_COMB_BLOCK
+                || ancestor.kind() == SyntaxKind::ALWAYS_BLOCK
+                    && ast::TimingControlStatement::cast(child).is_some_and(|timing| {
+                        matches!(timing.timing_control(), ast::TimingControl::ImplicitEventControl(_))
+                    });
             relation.process = ancestor
                 .text_range()
                 .and_then(|range| resolve_source_range(db, file_id.into(), range))
@@ -3113,6 +3123,11 @@ fn collect_enclosing_controls(
                 ast::TimingControl::EventControl(_)
                 | ast::TimingControl::EventControlWithExpression(_) => {
                     collect_trigger_inputs(db, bindings, file_id, control.syntax(), relation);
+                    None
+                }
+                ast::TimingControl::ImplicitEventControl(_)
+                    if ancestor.parent().is_some_and(|parent| parent.kind() == SyntaxKind::ALWAYS_BLOCK) =>
+                {
                     None
                 }
                 _ => Some(control.syntax()),
