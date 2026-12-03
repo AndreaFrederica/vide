@@ -270,6 +270,8 @@ pub(crate) struct Assignment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delayed_nonblocking_value: Option<(ide::assignment_trace::AssignmentValue<usize>, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub linear_write_order: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub initialization_at_start: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unresolved_control_only: Option<bool>,

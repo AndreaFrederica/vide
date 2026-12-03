@@ -137,6 +137,7 @@ pub struct AssignmentRelation {
     pub continuous_delay_expression: Option<(AssignmentValue<DefId>, u64)>,
     pub continuous_delay_tuple: Option<(Vec<AssignmentValue<DefId>>, u64)>,
     pub delayed_nonblocking_value: Option<(AssignmentValue<DefId>, u64)>,
+    pub linear_write_order: Option<u32>,
     pub initialization_at_start: bool,
     pub unresolved_control_only: bool,
     unresolved_effects: Vec<TraceLimit>,
@@ -1539,6 +1540,7 @@ fn index_task_inputs(
             continuous_delay_expression: None,
             continuous_delay_tuple: None,
             delayed_nonblocking_value: None,
+            linear_write_order: None,
             initialization_at_start: false,
             unresolved_control_only: false,
             unresolved_effects: Vec::new(),
@@ -1826,6 +1828,7 @@ fn initializer_relation(
         continuous_delay_expression: None,
         continuous_delay_tuple: None,
         delayed_nonblocking_value: None,
+        linear_write_order: None,
         initialization_at_start: declaration_initializes_at_start(parent),
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -2083,6 +2086,7 @@ fn assignment_relation(
         continuous_delay_expression: None,
         continuous_delay_tuple: None,
         delayed_nonblocking_value: None,
+        linear_write_order: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -2377,6 +2381,7 @@ fn unresolved_effect_relation(
         continuous_delay_expression: None,
         continuous_delay_tuple: None,
         delayed_nonblocking_value: None,
+        linear_write_order: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -3017,6 +3022,56 @@ fn can_sample_wait(condition: ast::Expression<'_>, depth: usize) -> bool {
     }
 }
 
+// Priority is meaningful only for writes in the same activation. Every statement
+// in this process must preserve the source order and the predicate inputs.
+fn has_linear_writes(
+    db: &dyn WorkspaceSymbolIndexDb,
+    bindings: &GenericInterfaceTypes,
+    file_id: FileId,
+    process: SyntaxNode<'_>,
+    target: DefId,
+    kind: AssignmentKind,
+) -> bool {
+    let mut count = 0;
+    for event in process.node_preorder() {
+        let WalkEvent::Enter(node) = event else { continue };
+        count += 1;
+        if count > 512 || ast::InvocationExpression::cast(node).is_some()
+            || increment_operand(node).is_some()
+            || ast::Declarator::cast(node).is_some_and(|item| item.initializer().is_some())
+        {
+            return false;
+        }
+        if ast::Statement::cast(node).is_some()
+            && !matches!(node.kind(), SyntaxKind::SEQUENTIAL_BLOCK_STATEMENT
+                | SyntaxKind::CONDITIONAL_STATEMENT | SyntaxKind::CASE_STATEMENT
+                | SyntaxKind::EXPRESSION_STATEMENT | SyntaxKind::EMPTY_STATEMENT)
+            && !(node.parent() == Some(process)
+                && ast::TimingControlStatement::cast(node).is_some_and(|timing| matches!(
+                    timing.timing_control(), ast::TimingControl::EventControl(_)
+                    | ast::TimingControl::EventControlWithExpression(_)
+                    | ast::TimingControl::ImplicitEventControl(_)
+                )))
+        {
+            return false;
+        }
+        if let Some(binary) = ast::BinaryExpression::cast(node)
+            && let Some(access) = access::assignment_operator(binary)
+        {
+            let nba = node.kind() == SyntaxKind::NONBLOCKING_ASSIGNMENT_EXPRESSION;
+            if access != ReferenceCategory::WRITE || nba != (kind == AssignmentKind::Nonblocking)
+                || !node.parent().is_some_and(|parent| parent.kind() == SyntaxKind::EXPRESSION_STATEMENT)
+                || !matches!(lower_value(db, bindings, file_id, binary.left()),
+                    Some(AssignmentValue::Signal(found)) if found == target)
+                || (!nba && matches!(binary.right(), ast::Expression::TimingControlExpression(_)))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn collect_enclosing_controls(
     db: &dyn WorkspaceSymbolIndexDb,
     bindings: &GenericInterfaceTypes,
@@ -3046,6 +3101,13 @@ fn collect_enclosing_controls(
                 .text_range()
                 .and_then(|range| resolve_source_range(db, file_id.into(), range))
                 .map(|(file_id, range)| FileRange { file_id, range });
+            if matches!(relation.kind, AssignmentKind::Blocking | AssignmentKind::Nonblocking)
+                && let [target] = relation.targets.as_slice()
+                && let Some(assignment) = assignment
+                && has_linear_writes(db, bindings, file_id, ancestor, *target, relation.kind)
+            {
+                relation.linear_write_order = Some(u32::from(assignment.start()));
+            }
             break;
         }
         if let Some(conditional) = ast::ConditionalStatement::cast(ancestor)
@@ -4647,6 +4709,45 @@ endmodule
                 !startup,
                 "{marker}",
             );
+        }
+    }
+
+    #[test]
+    fn marks_write_order_only_for_linear_single_target_processes() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module dut(input logic clk, a, b,
+    output logic /*marker:q*/q, /*marker:r*/r, /*marker:s*/s, control);
+    always @(posedge clk) begin
+        if (a) q <= 1'b0;
+        if (b) q <= 1'b1;
+    end
+    always @(posedge clk) begin
+        r <= 1'b0;
+        repeat (2) if (a) r <= 1'b1;
+    end
+    always_comb begin
+        control = a;
+        s = b;
+        if (control) s = ~b;
+    end
+endmodule
+"#,
+            "/linear_nba.sv",
+        );
+        for name in ["q", "r", "s"] {
+            let trace = host.make_analysis().trace_file_assignments(
+                position(file, &markers, name),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 2, max_signals: 16, max_assignments: 8 },
+            ).unwrap().unwrap();
+            let writes: Vec<_> = trace.assignments.iter().filter(|relation| relation.targets == [trace.root]).collect();
+            assert_eq!(writes.len(), 2);
+            if name == "q" {
+                assert!(writes[0].linear_write_order.unwrap() < writes[1].linear_write_order.unwrap());
+            } else {
+                assert!(writes.iter().all(|write| write.linear_write_order.is_none()));
+            }
         }
     }
 
