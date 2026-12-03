@@ -136,6 +136,7 @@ pub struct AssignmentRelation {
     pub continuous_variable_delay: Option<(DefId, u64)>,
     pub continuous_delay_expression: Option<(AssignmentValue<DefId>, u64)>,
     pub continuous_delay_tuple: Option<(Vec<AssignmentValue<DefId>>, u64)>,
+    pub delayed_nonblocking_value: Option<(AssignmentValue<DefId>, u64)>,
     pub initialization_at_start: bool,
     pub unresolved_control_only: bool,
     unresolved_effects: Vec<TraceLimit>,
@@ -1537,6 +1538,7 @@ fn index_task_inputs(
             continuous_variable_delay: None,
             continuous_delay_expression: None,
             continuous_delay_tuple: None,
+            delayed_nonblocking_value: None,
             initialization_at_start: false,
             unresolved_control_only: false,
             unresolved_effects: Vec::new(),
@@ -1823,6 +1825,7 @@ fn initializer_relation(
         continuous_variable_delay: None,
         continuous_delay_expression: None,
         continuous_delay_tuple: None,
+        delayed_nonblocking_value: None,
         initialization_at_start: declaration_initializes_at_start(parent),
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -2079,6 +2082,7 @@ fn assignment_relation(
         continuous_variable_delay: None,
         continuous_delay_expression: None,
         continuous_delay_tuple: None,
+        delayed_nonblocking_value: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -2178,6 +2182,16 @@ fn assignment_relation(
                 if relation.targets == [target] =>
             {
                 relation.value = lower_value(db, bindings, file_id, binary.right());
+                if kind == AssignmentKind::Nonblocking
+                    && let ast::Expression::TimingControlExpression(timed) = binary.right()
+                    && let ast::TimingControl::Delay(delay) = timed.timing()
+                    && delay.syntax().kind() == SyntaxKind::DELAY_CONTROL
+                    && let Some((unit, precision)) = assignment_timescale(delay.syntax())
+                    && let Some(delay_fs) = literal_delay_fs(delay.delay_value(), unit, precision)
+                    && let Some(value) = lower_value(db, bindings, file_id, timed.expr())
+                {
+                    relation.delayed_nonblocking_value = Some((value, delay_fs));
+                }
                 relation.word_read = lower_word_read(db, bindings, file_id, binary.right());
                 relation.field_read = lower_field_read(db, bindings, file_id, binary.right());
             }
@@ -2362,6 +2376,7 @@ fn unresolved_effect_relation(
         continuous_variable_delay: None,
         continuous_delay_expression: None,
         continuous_delay_tuple: None,
+        delayed_nonblocking_value: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -4632,6 +4647,36 @@ endmodule
                 !startup,
                 "{marker}",
             );
+        }
+    }
+
+    #[test]
+    fn preserves_fixed_delayed_nba_rhs_as_separate_evidence() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+`timescale 1ns/10ps
+module dut(input logic clk, d, input integer runtime_delay,
+    output logic /*marker:q*/q, /*marker:r*/r, /*marker:s*/s);
+    always @(posedge clk) begin
+        q <= #2 d;
+        r <= #runtime_delay d;
+        s <= d;
+    end
+endmodule
+"#,
+            "/delayed_nba.sv",
+        );
+        for name in ["q", "r", "s"] {
+            let trace = host.make_analysis().trace_file_assignments(
+                position(file, &markers, name),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 2, max_signals: 16, max_assignments: 8 },
+            ).unwrap().unwrap();
+            let d = trace.signals.iter().find(|signal| signal.name == "d").unwrap().def;
+            let assignment = trace.assignments.iter().find(|relation| relation.targets == [trace.root]).unwrap();
+            assert_eq!(assignment.value, (name == "s").then_some(AssignmentValue::Signal(d)));
+            assert_eq!(assignment.delayed_nonblocking_value,
+                (name == "q").then_some((AssignmentValue::Signal(d), 2_000_000)));
         }
     }
 

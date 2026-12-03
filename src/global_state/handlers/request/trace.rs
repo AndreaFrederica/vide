@@ -421,6 +421,8 @@ fn trace(
                     }).collect::<Option<Vec<_>>>()?;
                     Some((values, unit.to_string()))
                 }),
+                delayed_nonblocking_value: assignment.delayed_nonblocking_value
+                    .and_then(|(value, delay)| Some((value.try_map(&|def| ids.get(&def).copied())?, delay.to_string()))),
                 initialization_at_start: assignment.initialization_at_start.then_some(true),
                 unresolved_control_only: (assignment.unresolved_control_only && value.is_some())
                     .then_some(true),
