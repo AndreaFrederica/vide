@@ -1,12 +1,17 @@
 use std::collections::VecDeque;
 
+mod lookup;
+mod primitive;
+pub use primitive::PrimitiveTerminal;
+
 use base_db::salsa;
 use hir_def::{
     container::OwnerRef, def_id::DefId, owner::{OwnerId, OwnerKind},
     declaration::Declaration,
-    expr::{BinaryOp, Expr, ExprId, UnaryOp, declarator::{DeclId, DeclaratorParent}},
-    literal::Literal, module::{ModuleKind, port::{PortDirection, PortHeader, Ports}},
-    subroutine::{SubroutineKind, SubroutinePortDir, SubroutinePortId}, symbol::DefOriginLoc,
+    expr::{Arg, BinaryOp, Expr, ExprId, PropertyExpr, SequenceExpr, UnaryOp, declarator::{DeclId, DeclaratorParent}},
+    literal::Literal, module::{ModuleKind, modport::ModportSelection, port::{PortDirection, PortHeader, Ports}},
+    stmt::{ForInit, StmtKind},
+    subroutine::{SubroutineKind, SubroutinePortDir, SubroutinePortId}, symbol::{DefOrigin, DefOriginLoc},
     ty::{DriveStrength, NetKind, Strength, lower_drive_strength},
 };
 use hir_semantics::semantics::{Semantics, SemanticsImpl};
@@ -38,6 +43,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignmentKind {
     Continuous,
+    Primitive,
     Blocking,
     Nonblocking,
     Initialization,
@@ -74,12 +80,21 @@ pub enum TriggerEdge {
 pub struct AssignmentInput {
     pub signal: DefId,
     pub kind: AssignmentInputKind,
+    pub loop_index: Option<ProceduralLoopIndex<DefId>>,
+    pub read_bit: Option<i32>,
     pub trigger_qualifier: Option<GuardExpression<DefId>>,
     pub location: FileRange,
     pub hierarchical: bool,
     pub hierarchical_path: Option<Vec<String>>,
     pub hierarchical_indices: Vec<(usize, AssignmentValue<DefId>)>,
     pub interface_operand: Option<InterfaceOperand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum ProceduralLoopIndex<T> {
+    Fixed { start: i32, end_exclusive: i32 },
+    Parameter { start: i32, end_parameter: T },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -89,8 +104,14 @@ pub struct InterfaceOperand {
     pub path: String,
     index: Option<i32>,
     pub index_expression: Option<AssignmentValue<DefId>>,
-    pub range: Option<[i32; 2]>,
+    pub selection: ModportSelection,
     pub component: Option<[u32; 2]>,
+}
+
+impl InterfaceOperand {
+    pub fn requires_range(&self) -> bool {
+        self.selection == ModportSelection::Elaborated
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +126,11 @@ pub struct HierarchicalTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssignmentRelation {
     pub kind: AssignmentKind,
+    pub primitive: Option<PrimitiveTerminal>,
     pub location: FileRange,
     pub process: Option<FileRange>,
+    /// Immediately preceding conditional in the same sequential block as a memory load.
+    pub preceding_runtime_guard: Option<FileRange>,
     pub macro_operator: Option<MacroOperator>,
     pub latch_process: bool,
     pub implicit_sensitivity_process: bool,
@@ -138,6 +162,8 @@ pub struct AssignmentRelation {
     pub continuous_delay_tuple: Option<(Vec<AssignmentValue<DefId>>, u64)>,
     pub delayed_nonblocking_value: Option<(AssignmentValue<DefId>, u64)>,
     pub linear_write_order: Option<u32>,
+    /// Nominal time from simulation start, for an unconditional initial prefix.
+    pub initial_offset_fs: Option<u64>,
     pub initialization_at_start: bool,
     pub unresolved_control_only: bool,
     unresolved_effects: Vec<TraceLimit>,
@@ -183,8 +209,26 @@ pub struct GenerateBranch {
     pub alternatives: Vec<GenerateLabel>,
     pub loop_scope: bool,
     pub loop_variable: Option<String>,
+    pub loop_test: Option<GenerateLoopTest>,
     pub lone_if_condition: Option<AssignmentValue<usize>>,
+    pub selected_if_condition: Option<AssignmentValue<usize>>,
+    /// Indices in the condition are local to this list. Elaboration constants
+    /// do not consume the waveform dependency budget.
+    pub condition_parameters: Vec<GenerateParameter>,
     pub case_without_default: Option<GenerateCaseMatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerateParameter {
+    pub name: String,
+    pub declaration: FileRange,
+    pub packed_dimensions: Option<Vec<[i32; 2]>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerateLoopTest {
+    pub initial: i32,
+    pub condition: AssignmentValue<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +249,8 @@ pub enum AssignmentValue<T> {
     FillBit(bool),
     FillUnknown(char),
     Literal(String, bool),
+    /// Fixed unsigned 32-bit values in increasing subscript order.
+    UnsignedLookup(T, u32, Vec<u32>),
     Select(T, i32, i32),
     PackedCoordinateSelect(T, Vec<i32>),
     PackedIndexedSelect(T, Vec<Self>),
@@ -214,6 +260,8 @@ pub enum AssignmentValue<T> {
     BitSelect(T, Box<Self>),
     IndexedPartSelect(T, Box<Self>, IndexedPartSelect),
     Concat(Vec<Self>),
+    BoundRepeat(Box<Self>, Box<Self>),
+    Slice(Box<Self>, i32, i32),
     Cast(Option<u32>, bool, bool, Box<Self>),
     Unary(ValueUnary, Box<Self>),
     Binary(ValueBinary, Box<Self>, Box<Self>),
@@ -248,6 +296,7 @@ pub enum ValueUnary {
     ReduceAnd,
     ReduceOr,
     ReduceXor,
+    Clog2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -297,6 +346,9 @@ impl<T> AssignmentValue<T> {
             Self::FillBit(value) => AssignmentValue::FillBit(value),
             Self::FillUnknown(value) => AssignmentValue::FillUnknown(value),
             Self::Literal(bits, signed) => AssignmentValue::Literal(bits, signed),
+            Self::UnsignedLookup(selector, start, rows) => {
+                AssignmentValue::UnsignedLookup(convert(selector)?, start, rows)
+            }
             Self::Select(value, left, right) => {
                 AssignmentValue::Select(convert(value)?, left, right)
             }
@@ -335,6 +387,12 @@ impl<T> AssignmentValue<T> {
             Self::Concat(parts) => AssignmentValue::Concat(
                 parts.into_iter().map(|part| part.try_map(convert)).collect::<Option<_>>()?,
             ),
+            Self::BoundRepeat(count, part) => AssignmentValue::BoundRepeat(
+                Box::new(count.try_map(convert)?), Box::new(part.try_map(convert)?),
+            ),
+            Self::Slice(value, left, right) => {
+                AssignmentValue::Slice(Box::new(value.try_map(convert)?), left, right)
+            }
             Self::Cast(width, signed, two_state, value) => {
                 AssignmentValue::Cast(width, signed, two_state, Box::new(value.try_map(convert)?))
             }
@@ -484,13 +542,17 @@ pub struct TraceSignal {
     pub def: DefId,
     pub name: String,
     pub declaration: Option<FileRange>,
+    pub port_redeclarations: Vec<FileRange>,
     pub signed: Option<bool>,
     pub plain_resolved_net: bool,
     pub packed_range: Option<[i32; 2]>,
     pub packed_dimensions: Option<Vec<[i32; 2]>>,
     pub packed_dimension_count: Option<usize>,
+    pub packed_element_range: Option<[i32; 2]>,
+    pub named_packed_array: bool,
     pub packed_struct: Option<FileRange>,
     pub lexical_scope: Vec<String>,
+    pub procedural_loop_variable: bool,
     pub enum_value: Option<TraceEnumValue>,
     pub enum_value_unavailable: Option<bool>,
     pub package_parameter_value: Option<TraceEnumValue>,
@@ -521,40 +583,50 @@ pub(crate) fn hierarchical_reference_modules(
         TraceDirection::Drivers => ReferenceCategory::WRITE,
         TraceDirection::Loads => ReferenceCategory::READ,
     };
-    let names: FxHashSet<_> = signals.iter().map(|signal| signal.name.as_str()).collect();
+    let hierarchy = trace_hierarchy(db);
+    let mut qualifiers = FxHashMap::<&str, FxHashSet<hir_def::Ident>>::default();
+    for signal in signals {
+        let names = qualifiers.entry(signal.name.as_str()).or_default();
+        let mut owner = signal.def.declaration_origin(db).container_id(db);
+        while owner.kind(db) != OwnerKind::Module {
+            let Some(parent) = owner.parent(db) else { break };
+            owner = parent;
+        }
+        if let Some(module) = owner.name(db) {
+            names.extend(hierarchy.instances.get(&module).into_iter().flatten().cloned());
+            names.insert(module);
+        }
+    }
     let root_name = signals.iter().find(|signal| signal.def == root).map(|signal| signal.name.as_str());
     let mut results: FxHashMap<_, HierarchicalReferenceModules> = signals
         .iter()
         .map(|signal| (signal.def, HierarchicalReferenceModules::default()))
         .collect();
-    let mut files: Vec<_> = db.files().into_iter().collect();
-    files.sort_unstable();
-    for file_id in files {
+    for &file_id in db.indexed_source_files().iter() {
         db.unwind_if_revision_cancelled();
-        let references = dotted_reference_names(db, SourceFileQueryKey::new(db, file_id));
-        // A short dotted name is frequently an interface or struct access.
-        // Keep the complete search for the requested signal. Intermediate
-        // signals also get ancestor checks from the elaborated design.
-        let relevant = |name: &str, qualified| {
-            names.contains(name) && (qualified || root_name == Some(name))
+        let index = trace_file_names(db, SourceFileQueryKey::new(db, file_id));
+        // Short references to intermediate signals can come from a sibling
+        // module. Exclude ordinary struct fields before resolving AST tokens.
+        let relevant = |name: &str, qualifier: Option<&hir_def::Ident>| {
+            qualifiers.get(name).is_some_and(|names| {
+                root_name == Some(name) || qualifier.is_none_or(|q| names.contains(q))
+            })
         };
-        if !references.iter().any(|(name, qualified)| relevant(name.as_str(), *qualified)) {
+        if !index.references.iter().any(|(name, qualifier)| relevant(name.as_str(), qualifier.as_ref())) {
             continue;
         }
         let tree = db.parse(file_id.into());
         // Macro-emitted names can share offsets with other syntax tokens.
         // Resolve the actual AST token instead of looking it up by offset.
-        for (name, token, qualified) in dotted_references(tree.root()) {
+        for event in tree.root().elem_preorder() {
+            let WalkEvent::Enter(SyntaxElement::Node(node)) = event else { continue };
+            let Some((name, token, qualifier)) = dotted_reference(node) else { continue };
             db.unwind_if_revision_cancelled();
-            if !relevant(name.as_str(), qualified) {
+            if !relevant(name.as_str(), qualifier.as_ref()) {
                 continue;
             }
-            let Some(DefinitionClass::Definition(def)) =
-                DefinitionClass::resolve(db, file_id.into(), token).unique()
+            let Some(DefinitionClass::Definition(def)) = trace_definition(db, &[], file_id, token)
             else { continue };
-            if !qualified && def != root {
-                continue;
-            }
             let Some(result) = results.get_mut(&def) else { continue };
             if result.truncated
                 || !access::classify(db, file_id, def, token, &ReferenceContext::Plain).contains(category)
@@ -590,35 +662,74 @@ pub(crate) fn hierarchical_reference_modules(
     results
 }
 
-#[salsa::tracked(returns(clone))]
-fn dotted_reference_names(
-    db: &dyn WorkspaceSymbolIndexDb,
-    key: SourceFileQueryKey,
-) -> Arc<FxHashMap<hir_def::Ident, bool>> {
-    let tree = db.parse(key.file_id(db).into());
-    let mut references = FxHashMap::default();
-    for (name, _, qualified) in dotted_references(tree.root()) {
-        *references.entry(name).or_default() |= qualified;
-    }
-    Arc::new(references)
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TraceFileNames {
+    references: FxHashSet<(hir_def::Ident, Option<hir_def::Ident>)>,
+    instances: Vec<(hir_def::Ident, hir_def::Ident, hir_def::Ident)>,
 }
 
-fn dotted_references(
-    root: SyntaxNode<'_>,
-) -> impl Iterator<Item = (hir_def::Ident, SyntaxTokenWithParent<'_>, bool)> {
-    root.elem_preorder().filter_map(|event| {
-        let WalkEvent::Enter(SyntaxElement::Node(node)) = event else { return None };
-        let name = ast::ScopedName::cast(node)?;
-        if !name.separator().is_some_and(|part| part.kind() == TokenKind::DOT) {
-            return None;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TraceHierarchy {
+    parents: FxHashMap<hir_def::Ident, FxHashSet<hir_def::Ident>>,
+    instances: FxHashMap<hir_def::Ident, FxHashSet<hir_def::Ident>>,
+}
+
+#[salsa::tracked(returns(clone))]
+fn trace_hierarchy(db: &dyn WorkspaceSymbolIndexDb) -> Arc<TraceHierarchy> {
+    let mut hierarchy = TraceHierarchy::default();
+    for &file in db.indexed_source_files().iter() {
+        let index = trace_file_names(db, SourceFileQueryKey::new(db, file));
+        for (parent, module, instance) in &index.instances {
+            hierarchy.parents.entry(module.clone()).or_default().insert(parent.clone());
+            hierarchy.instances.entry(module.clone()).or_default().insert(instance.clone());
         }
-        let ast::Name::IdentifierName(right) = name.right() else { return None };
-        let tok = right.identifier()?;
-        let qualified = matches!(name.left(), ast::Name::ScopedName(left)
-            if left.separator().is_some_and(|part| part.kind() == TokenKind::DOT));
-        let ident = hir_def::lower_ident_opt(Some(tok))?;
-        Some((ident, SyntaxTokenWithParent { parent: right.syntax(), tok }, qualified))
-    })
+    }
+    Arc::new(hierarchy)
+}
+
+#[salsa::tracked(returns(clone))]
+fn trace_file_names(
+    db: &dyn WorkspaceSymbolIndexDb,
+    key: SourceFileQueryKey,
+) -> Arc<TraceFileNames> {
+    let tree = db.parse(key.file_id(db).into());
+    let mut index = TraceFileNames::default();
+    for event in tree.root().elem_preorder() {
+        let WalkEvent::Enter(SyntaxElement::Node(node)) = event else { continue };
+        if let Some((name, _, qualifier)) = dotted_reference(node) {
+            index.references.insert((name, qualifier));
+        }
+        let Some(instantiation) = ast::HierarchyInstantiation::cast(node) else { continue };
+        let Some(module) = hir_def::lower_ident_opt(instantiation.type_()) else { continue };
+        let Some(parent) = syntax::SyntaxAncestors::start_from(node)
+            .find_map(ast::ModuleDeclaration::cast)
+            .and_then(|module| hir_def::lower_ident_opt(module.name()))
+        else { continue };
+        for instance in instantiation.instances().children() {
+            if let Some(name) = hir_def::lower_ident_opt(instance.decl().and_then(|decl| decl.name())) {
+                index.instances.push((parent.clone(), module.clone(), name));
+            }
+        }
+    }
+    Arc::new(index)
+}
+
+fn dotted_reference(
+    node: SyntaxNode<'_>,
+) -> Option<(hir_def::Ident, SyntaxTokenWithParent<'_>, Option<hir_def::Ident>)> {
+    let name = ast::ScopedName::cast(node)?;
+    if name.separator()?.kind() != TokenKind::DOT {
+        return None;
+    }
+    let ast::Name::IdentifierName(right) = name.right() else { return None };
+    let tok = right.identifier()?;
+    let qualifier = match name.left() {
+        ast::Name::IdentifierName(left) => hir_def::lower_ident_opt(left.identifier()),
+        ast::Name::IdentifierSelectName(left) => hir_def::lower_ident_opt(left.identifier()),
+        _ => None,
+    };
+    let ident = hir_def::lower_ident_opt(Some(tok))?;
+    Some((ident, SyntaxTokenWithParent { parent: right.syntax(), tok }, qualifier))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,7 +753,7 @@ fn resolve_interface_members(
     bindings: &GenericInterfaceTypes,
     formal: DefId,
     member: &hir_def::Ident,
-) -> Option<Vec<(DefId, Option<[i32; 2]>)>> {
+) -> Option<Vec<(DefId, ModportSelection)>> {
     if let Some((_, interface, modport)) = bindings.iter().find(|(port, _, _)| *port == formal) {
         hir_def::pathres::resolve_generic_interface_operand(db, formal, *interface, modport.as_ref(), member)
     } else {
@@ -951,12 +1062,59 @@ pub(crate) fn module_assignments(
     Some((signals.into_iter().map(|def| trace_signal(db, def)).collect(), assignments, truncated))
 }
 
+fn packed_enum_array(
+    db: &dyn WorkspaceSymbolIndexDb,
+    def: DefId,
+) -> Option<(Option<[i32; 2]>, [i32; 2])> {
+    let mut remaining = 1024;
+    TypeSystem::new(db).packed_enum_array_with(def, |expr| packed_bound(db, expr, 32, &mut remaining))
+}
+
+// A named element such as `T [0:Stages]` can acquire additional axes from
+// the type argument at each instance. Preserve the subscript for elaboration.
+fn named_packed_array(db: &dyn WorkspaceSymbolIndexDb, def: DefId) -> bool {
+    use hir_def::expr::data_ty::{DataTy, Dimension};
+    let Some(DataTy::PackedNamed(_, dimensions)) = def.data_type(db) else {
+        return false;
+    };
+    if dimensions.is_empty() || !dimensions.iter().all(|dim| matches!(dim, Dimension::Range(..))) {
+        return false;
+    }
+    let Some(decl) = def.declaration_origin(db).as_decl(db) else { return false };
+    decl.cont_id.data(db).declarator(decl.value).dimensions.is_empty()
+        && parameter_declarator(db, def).is_none()
+}
+
 fn trace_signal(db: &dyn WorkspaceSymbolIndexDb, def: DefId) -> TraceSignal {
     let types = TypeSystem::new(db);
-    let packed_dimensions = types.literal_packed_dimensions_of_def(def)
-        .filter(|dimensions| dimensions.len() > 1);
-    let packed_dimension_count = packed_dimensions.is_none()
-        .then(|| types.packed_dimension_count_of_def(def).filter(|count| *count > 1)).flatten();
+    let origin = def.declaration_origin(db);
+    let source_location = |declaration: DefOrigin| {
+        let source = declaration.name_range(db)?;
+        let (file_id, range) = resolve_source_range(db, source.file_id, source.value)?;
+        Some(FileRange { file_id, range })
+    };
+    // A non-ANSI port can have a separate wire/reg declaration. A simulator
+    // may use that declaration as the source location for the very same net.
+    let port_redeclarations = if def.is_non_ansi_port(db) {
+        def.declaration_origins(db)
+            .into_iter()
+            .filter(|&other| other != origin)
+            .filter_map(source_location)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (packed_dimensions, packed_dimension_count, packed_element_range) = match packed_enum_array(db, def) {
+        Some((Some(outer), inner)) => (Some(vec![outer, inner]), None, None),
+        Some((None, inner)) => (None, Some(2), Some(inner)),
+        None => {
+            let dimensions = types.literal_packed_dimensions_of_def(def)
+                .filter(|dimensions| dimensions.len() > 1);
+            let count = dimensions.is_none()
+                .then(|| types.packed_dimension_count_of_def(def).filter(|count| *count > 1)).flatten();
+            (dimensions, count, None)
+        }
+    };
     let enum_value = trace_enum_value(db, def);
     let enum_value_unavailable = (enum_value.is_none()
         && matches!(def.declaration_origin(db).loc(db), DefOriginLoc::EnumMember { .. }))
@@ -972,29 +1130,42 @@ fn trace_signal(db: &dyn WorkspaceSymbolIndexDb, def: DefId) -> TraceSignal {
     }).flatten();
     let package_parameter_value_unavailable =
         (package_parameter && package_parameter_value.is_none()).then_some(true);
+    let mut remaining = 1024;
+    let structure = types.packed_struct_shape_with(def, |expr| {
+        packed_bound(db, expr, 32, &mut remaining)
+    });
     TraceSignal {
         def,
-        signed: TypeSystem::new(db).packed_signedness_of_def(def),
+        signed: structure.map(|(_, signed)| signed).or_else(|| types.packed_signedness_of_def(def)),
         plain_resolved_net: undelayed_continuous_target(db, def, true),
-        packed_range: TypeSystem::new(db).literal_packed_range_of_def(def),
+        packed_range: structure.map(|(range, _)| range).or_else(|| types.literal_packed_range_of_def(def)),
+        named_packed_array: packed_dimensions.is_none() && packed_dimension_count.is_none()
+            && named_packed_array(db, def),
         packed_dimensions,
         packed_dimension_count,
+        packed_element_range,
         enum_value,
         enum_value_unavailable,
         package_parameter_value,
         package_parameter_value_unavailable,
         instance_parameter: (parameter && !in_package).then_some(true),
         lexical_scope: trace_lexical_scope(db, def),
-        packed_struct: TypeSystem::new(db).package_packed_struct(def).and_then(|typedef| {
+        procedural_loop_variable: origin.as_decl(db).is_some_and(|decl| {
+            let body = decl.cont_id.data(db);
+            let DeclaratorParent::StmtId(stmt) = body.declarator(decl.value).parent else {
+                return false;
+            };
+            matches!(&body.stmt(stmt).kind, StmtKind::For { inits: ForInit::Init(inits), .. }
+                if inits.iter().any(|(_, id)| *id == decl.value))
+        }),
+        packed_struct: types.package_packed_struct(def).and_then(|typedef| {
             let source = typedef.declaration_origin(db).name_range(db)?;
             let (file_id, range) = resolve_source_range(db, source.file_id, source.value)?;
             Some(FileRange { file_id, range })
         }),
         name: def.name(db).map(|name| name.to_string()).unwrap_or_default(),
-        declaration: def.declaration_origin(db).name_range(db).and_then(|source| {
-            let (file_id, range) = resolve_source_range(db, source.file_id, source.value)?;
-            Some(FileRange { file_id, range })
-        }),
+        declaration: source_location(origin),
+        port_redeclarations,
     }
 }
 
@@ -1014,7 +1185,11 @@ fn trace_enum_value_at(
     };
     let data = enum_id.cont_id.data(db);
     let members = data.enum_def(enum_id.value).members.get(..=*index as usize)?;
-    let (width, signed) = TypeSystem::new(db).enum_member_packed_shape(def)?;
+    // The range may itself refer to another enum or a typed package
+    // constant. Share the initializer's recursion and expression budgets.
+    let (width, signed) = TypeSystem::new(db).enum_member_packed_shape_with(def, |expr| {
+        packed_bound(db, expr, depth, remaining)
+    })?;
     if !(1..=4096).contains(&width) {
         return None;
     }
@@ -1028,7 +1203,15 @@ fn trace_enum_value_at(
         }
         let Some(initializer) = member.initializer else { continue };
         let bits = match data.expr(initializer) {
-            Expr::Literal(Literal::Int(integer)) => enum_literal_bits(integer, width)?,
+            Expr::Literal(Literal::Int(integer))
+                if integer.get_bit_width() == width
+                    || matches!(
+                        integer_sizing(db, enum_id.with_value(initializer))?,
+                        IntegerSizing::Explicit
+                    ) =>
+            {
+                enum_literal_bits(integer, width)?
+            }
             _ => {
                 if width > u128::BITS as usize {
                     return None;
@@ -1050,6 +1233,21 @@ fn trace_enum_value_at(
     increment_enum_value("0".repeat(width), signed, members.len() - 1)
 }
 
+fn packed_bound(
+    db: &dyn WorkspaceSymbolIndexDb,
+    expr: OwnerRef<ExprId>,
+    depth: usize,
+    remaining: &mut usize,
+) -> Option<i128> {
+    let value = enum_arithmetic(db, expr, depth, remaining)?;
+    let bits = value.bits_at(value.width)?;
+    if value.signed {
+        Some(extend_enum_bits(bits, value.width, true) as i128)
+    } else {
+        i128::try_from(bits).ok()
+    }
+}
+
 fn enum_literal_bits(integer: &syntax::value::SVInt, width: usize) -> Option<String> {
     if integer.get_bit_width() != width || integer.has_unknown() {
         return None;
@@ -1058,6 +1256,32 @@ fn enum_literal_bits(integer: &syntax::value::SVInt, width: usize) -> Option<Str
         return None;
     };
     Some(bits)
+}
+
+enum IntegerSizing {
+    Explicit,
+    UnsizedBased,
+    Decimal,
+}
+
+// The lowered integer alone cannot distinguish `'d4` from `32'd4`, and
+// Slang stores plain decimal tokens at their minimum magnitude width.
+fn integer_sizing(
+    db: &dyn WorkspaceSymbolIndexDb,
+    expr: OwnerRef<ExprId>,
+) -> Option<IntegerSizing> {
+    let file = expr.cont_id.file(db);
+    let source = db.body_with_source_map(expr.cont_id).source_map().expr_srcs.hir_to_src(expr.value)?;
+    let tree = db.parse(file);
+    let mut node = db.ast_id_map(file).node(source, &tree)?;
+    while let Some(paren) = ast::ParenthesizedExpression::cast(node) {
+        node = paren.expression().syntax();
+    }
+    if node.kind() == SyntaxKind::INTEGER_LITERAL_EXPRESSION {
+        return Some(IntegerSizing::Decimal);
+    }
+    let vector = ast::IntegerVectorExpression::cast(node)?;
+    Some(if vector.size().is_none() { IntegerSizing::UnsizedBased } else { IntegerSizing::Explicit })
 }
 
 // Every supported operator propagates the result's width and signedness to
@@ -1140,9 +1364,33 @@ fn enum_arithmetic(
     match data.expr(expr.value) {
         Expr::Literal(Literal::Int(integer)) => {
             let bits = enum_literal_bits(integer, integer.get_bit_width())?;
-            EnumArithmetic::from_bits(&bits, integer.is_signed())
+            let mut value = EnumArithmetic::from_bits(&bits, integer.is_signed())?;
+            match integer_sizing(db, expr)? {
+                IntegerSizing::Explicit => {}
+                IntegerSizing::Decimal if value.width > 32 => return None,
+                IntegerSizing::Decimal => value = EnumArithmetic::literal(value.unsigned_bits, 32, true),
+                IntegerSizing::UnsizedBased => {
+                    value = EnumArithmetic::literal(value.unsigned_bits, value.width.max(32), value.signed);
+                }
+            }
+            Some(value)
         }
         Expr::Ident(_) | Expr::Field { .. } => enum_constant_operand(db, expr, depth, remaining),
+        // Slang represents ordered function arguments as properties.
+        Expr::Property(PropertyExpr::Simple(inner))
+        | Expr::Sequence(SequenceExpr::Simple { expr: inner, repetition: None }) => operand(*inner),
+        Expr::Call { callee, args } => {
+            let Expr::Ident(name) = data.expr(*callee) else { return None };
+            let [Arg::Ordered(arg)] = args.as_ref() else { return None };
+            if name.as_str() != "$clog2" {
+                return None;
+            }
+            // The argument is self-determined and interpreted as unsigned.
+            let value = operand(*arg)?;
+            let bits = value.bits_at(value.width)?;
+            let width = u128::BITS - bits.saturating_sub(1).leading_zeros();
+            Some(EnumArithmetic::literal(u128::from(width), 32, true))
+        }
         Expr::Unary { op, expr } => {
             let value = operand(*expr)?;
             let apply = |bits: u128| match op {
@@ -1239,7 +1487,7 @@ fn package_parameter_value(
         return None;
     }
     let initializer = declarator.initializer?;
-    if inferred_type && !matches!(data.expr(initializer), Expr::Literal(Literal::Int(_))) {
+    if inferred_type && !matches!(data.expr(initializer), Expr::Literal(Literal::Int(_)) | Expr::Call { .. }) {
         return None;
     }
     let value = enum_arithmetic(db, decl.with_value(initializer), depth, remaining)?;
@@ -1375,11 +1623,15 @@ fn file_assignment_index(
         }
     };
     let mut nested_modules = 0usize;
+    let mut initial = None;
     for event in root.elem_preorder() {
-        if let WalkEvent::Leave(SyntaxElement::Node(node)) = event
-            && ast::ModuleDeclaration::can_cast(root.kind()) && node != root && ast::ModuleDeclaration::can_cast(node.kind())
-        {
-            nested_modules -= 1;
+        if let WalkEvent::Leave(SyntaxElement::Node(node)) = event {
+            if ast::ModuleDeclaration::can_cast(root.kind()) && node != root && ast::ModuleDeclaration::can_cast(node.kind()) {
+                nested_modules -= 1;
+            }
+            if node.kind() == SyntaxKind::INITIAL_BLOCK {
+                initial = None;
+            }
         }
         let WalkEvent::Enter(SyntaxElement::Node(node)) = event else {
             continue;
@@ -1392,9 +1644,22 @@ fn file_assignment_index(
         if nested_modules != 0 {
             continue;
         }
+        if node.kind() == SyntaxKind::INITIAL_BLOCK {
+            initial = Some(InitialSchedule::default());
+        } else if let Some(schedule) = &mut initial
+            && let Some(statement) = ast::Statement::cast(node)
+            && schedule.advance(statement).is_none()
+        {
+            initial = None;
+        }
         if let Some(condition) = ast::IfGenerate::cast(node) {
             record_generate_site(condition.block().syntax());
-            if let Some(other) = condition.else_clause() {
+            // A direct `else if` is visited as its own condition. Counting
+            // the `if` token as another block makes its `begin` line look
+            // ambiguous to elaborators that provide line numbers only.
+            if let Some(other) = condition.else_clause()
+                && !ast::IfGenerate::can_cast(other.clause().syntax().kind())
+            {
                 record_generate_site(other.clause().syntax());
             }
         } else if let Some(case) = ast::CaseGenerate::cast(node) {
@@ -1406,10 +1671,27 @@ fn file_assignment_index(
         } else if ast::GenerateBlock::can_cast(node.kind()) {
             record_generate_site(node);
         }
-        let relation = if let Some(binary) = ast::BinaryExpression::cast(node)
+        let relation = if let Some(gate) = ast::PrimitiveInstantiation::cast(node) {
+            primitive::index_primitive(db, bindings, file_id, gate, &mut index);
+            continue;
+        } else if let Some(binary) = ast::BinaryExpression::cast(node)
             && access::assignment_operator(binary).is_some()
         {
-            assignment_relation(db, bindings, file_id, binary)
+            let offset = initial.as_ref().map(|schedule| schedule.elapsed_fs);
+            let relation = assignment_relation(db, bindings, file_id, binary, offset);
+            if let Some(write) = &relation
+                && matches!(binary.left(), ast::Expression::PrimaryExpression(
+                    ast::PrimaryExpression::ConcatenationExpression(_)
+                ))
+                && let Some(parts) = packed_write_components(db, bindings, file_id, binary, write)
+            {
+                db.unwind_if_revision_cancelled();
+                for part in parts {
+                    index.insert(part);
+                }
+                continue;
+            }
+            relation
         } else if let Some(declaration) = ast::Declarator::cast(node) {
             initializer_relation(db, bindings, file_id, declaration)
         } else if let Some(operand) = increment_operand(node) {
@@ -1507,9 +1789,11 @@ fn index_task_inputs(
             OwnerRef::new(callee, SubroutinePortId(port as u32)),
         ));
         let mut relation = AssignmentRelation {
+            primitive: None,
             kind: AssignmentKind::TaskInput,
             location: FileRange { file_id: source_file, range },
             process: None,
+            preceding_runtime_guard: None,
             macro_operator: None,
             latch_process: false,
             implicit_sensitivity_process: false,
@@ -1541,6 +1825,7 @@ fn index_task_inputs(
             continuous_delay_tuple: None,
             delayed_nonblocking_value: None,
             linear_write_order: None,
+            initial_offset_fs: None,
             initialization_at_start: false,
             unresolved_control_only: false,
             unresolved_effects: Vec::new(),
@@ -1553,18 +1838,31 @@ fn index_task_inputs(
     Some(())
 }
 
+fn is_observation_task(name: &str) -> bool {
+    matches!(
+        name,
+        "$dumpfile" | "$dumpvars" | "$display" | "$write"
+            | "$fsdbDumpfile" | "$fsdbDumpvars" | "$fsdbDumpMDA"
+    )
+}
+
 fn call_can_write(
     db: &dyn WorkspaceSymbolIndexDb,
     file_id: FileId,
     invocation: ast::InvocationExpression<'_>,
 ) -> bool {
+    let system_name = crate::signature_help::system_identifier_of(invocation.left());
+    // Loading the simulator's PLI table registers the FSDB dump tasks too.
+    // Their signal arguments are observed, never assigned by the recorder.
+    if system_name.as_deref().is_some_and(is_observation_task) {
+        return false;
+    }
     if invocation.syntax().parent().is_some_and(|parent| {
         ast::ExpressionStatement::can_cast(parent.kind())
             || ast::VoidCastedCallStatement::can_cast(parent.kind())
     }) {
         return true;
     }
-    let system_name = crate::signature_help::system_identifier_of(invocation.left());
     if let Some(name) = system_name.as_deref() {
         return is_runtime_input(Some(name)) || registered_system_call(db, file_id, name);
     }
@@ -1601,11 +1899,21 @@ fn undelayed_continuous_target(
             }
             _ => false,
         },
-        DeclaratorParent::PortDeclId(port) if matches!(&body.ports, Ports::Ansi(_)) => matches!(
-            &body.ports.get(port).header,
-            PortHeader::Net { dir: PortDirection::Output | PortDirection::Inout, net_ty }
-                if net_kind(net_ty.kind)
-        ),
+        DeclaratorParent::PortDeclId(port) if matches!(&body.ports, Ports::Ansi(_)) => {
+            match &body.ports.get(port).header {
+                PortHeader::Net { dir: PortDirection::Output | PortDirection::Inout, net_ty } => {
+                    net_kind(net_ty.kind)
+                }
+                // An output variable can be driven by a continuous assignment.
+                // Preserve X/Z semantics and keep it out of net resolution.
+                PortHeader::Var { dir: PortDirection::Output, .. } if !resolved_net_only => {
+                    let types = TypeSystem::new(db);
+                    types.packed_vector_is_two_state(target) == Some(false)
+                        && types.packed_signedness_of_def(target).is_some()
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -1732,6 +2040,62 @@ fn continuous_delay_fs(delay: ast::TimingControl<'_>) -> Option<[u64; 3]> {
     }
 }
 
+// Follow the syntax walk once, in execution order only for a straight-line
+// prefix. A wait, task, fork, branch or intra-assignment delay ends the proof
+// for the rest of this process. Round every delay before adding it.
+#[derive(Default)]
+struct InitialSchedule {
+    scale: Option<(u64, u64)>,
+    elapsed_fs: u64,
+}
+
+impl InitialSchedule {
+    fn advance(&mut self, statement: ast::Statement<'_>) -> Option<()> {
+        use ast::Statement::*;
+        match statement {
+            EmptyStatement(_) => {}
+            BlockStatement(block) if block.syntax().kind() == SyntaxKind::SEQUENTIAL_BLOCK_STATEMENT => {}
+            // Installing or removing a procedural override consumes no time.
+            // Its lifetime is still unresolved, but subsequent statements in
+            // this straight-line process keep their known execution offsets.
+            ProceduralAssignStatement(_) | ProceduralDeassignStatement(_) => {}
+            TimingControlStatement(timing) => {
+                let ast::TimingControl::Delay(delay) = timing.timing_control() else { return None };
+                if delay.syntax().kind() != SyntaxKind::DELAY_CONTROL {
+                    return None;
+                }
+                if self.scale.is_none() {
+                    self.scale = assignment_timescale(delay.syntax());
+                }
+                let (unit, precision) = self.scale?;
+                let mut value = delay.delay_value();
+                while let ast::Expression::PrimaryExpression(ast::PrimaryExpression::ParenthesizedExpression(inner)) = value {
+                    value = inner.expression();
+                }
+                let duration = literal_delay_fs(value, unit, precision)?;
+                self.elapsed_fs = self.elapsed_fs.checked_add(duration)?;
+            }
+            ExpressionStatement(statement) => {
+                let expression = statement.expr();
+                if let Some(binary) = ast::BinaryExpression::cast(expression.syntax()) {
+                    access::assignment_operator(binary)?;
+                    if matches!(binary.right(), ast::Expression::TimingControlExpression(_)) {
+                        return None;
+                    }
+                } else {
+                    let invocation = ast::InvocationExpression::cast(expression.syntax())?;
+                    let name = crate::signature_help::system_identifier_of(invocation.left())?;
+                    if !is_observation_task(&name) {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
 fn declaration_initializes_at_start(node: SyntaxNode<'_>) -> bool {
     let Some(declaration) = ast::DataDeclaration::cast(node) else {
         return false;
@@ -1793,9 +2157,11 @@ fn initializer_relation(
     };
     let (location_file, range) = resolve_source_range(db, file_id.into(), node.text_range()?)?;
     let mut relation = AssignmentRelation {
+        primitive: None,
         kind,
         location: FileRange { file_id: location_file, range },
         process: None,
+        preceding_runtime_guard: None,
         macro_operator: None,
         latch_process: false,
         implicit_sensitivity_process: false,
@@ -1829,6 +2195,7 @@ fn initializer_relation(
         continuous_delay_tuple: None,
         delayed_nonblocking_value: None,
         linear_write_order: None,
+        initial_offset_fs: None,
         initialization_at_start: declaration_initializes_at_start(parent),
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -1864,7 +2231,7 @@ fn macro_operator(
     };
     let index = token.preprocessor_trace_emitted_token_index()?;
     let parsed = db.parsed_compilation_unit(file_id);
-    let trace = parsed.preprocessor_trace.as_ref()?;
+    let trace = parsed.preprocessor_trace()?;
     let emitted = trace.emitted_tokens.get(index as usize)?;
     let TokenOrigin::MacroBody { macro_name, body_token_range, expansion_id, parent_expansion_id, .. } = &emitted.origin else {
         return None;
@@ -2019,6 +2386,7 @@ fn assignment_relation(
     bindings: &GenericInterfaceTypes,
     file_id: FileId,
     binary: ast::BinaryExpression<'_>,
+    initial_offset_fs: Option<u64>,
 ) -> Option<AssignmentRelation> {
     let node = binary.syntax();
     let parent = node.parent()?;
@@ -2053,9 +2421,11 @@ fn assignment_relation(
     }
     let (location_file, range) = resolve_source_range(db, file_id.into(), node.text_range()?)?;
     let mut relation = AssignmentRelation {
+        primitive: None,
         kind,
         location: FileRange { file_id: location_file, range },
         process: None,
+        preceding_runtime_guard: None,
         macro_operator: macro_operator(db, location_file, range, binary),
         latch_process: false,
         implicit_sensitivity_process: false,
@@ -2087,6 +2457,7 @@ fn assignment_relation(
         continuous_delay_tuple: None,
         delayed_nonblocking_value: None,
         linear_write_order: None,
+        initial_offset_fs,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -2181,7 +2552,16 @@ fn assignment_relation(
         }
     }
     if access::assignment_operator(binary) == Some(ReferenceCategory::WRITE) {
-        match lower_value(db, bindings, file_id, binary.left()) {
+        relation.target_field = lower_field_read(db, bindings, file_id, binary.left())
+            .filter(|(signal, _)| relation.targets.contains(signal));
+        let target = match lower_value(db, bindings, file_id, binary.left()) {
+            // The signedness of a struct member applies to reads. Its lvalue
+            // still designates the same bits in the packed receiver.
+            Some(AssignmentValue::Cast(None, true, false, selection))
+                if relation.target_field.is_some() => Some(*selection),
+            target => target,
+        };
+        match target {
             Some(AssignmentValue::Signal(target) | AssignmentValue::ScopedSignal(target, _))
                 if relation.targets == [target] =>
             {
@@ -2281,17 +2661,120 @@ fn assignment_relation(
                 }
             }
         }
-    }
-    if access::assignment_operator(binary) == Some(ReferenceCategory::WRITE)
-        && let Some((signal, field)) = lower_field_read(db, bindings, file_id, binary.left())
-        && relation.targets.contains(&signal)
+        if relation.target_field.is_some() && relation.value.is_none() {
+            relation.value = lower_value(db, bindings, file_id, binary.right());
+        }
+    } else if kind == AssignmentKind::Blocking
+        && let [target] = relation.targets.as_slice()
+        && let Some(op) = match binary.operator_token().map(|token| token.kind()) {
+            Some(TokenKind::AND_EQUAL) => Some(ValueBinary::BitAnd),
+            Some(TokenKind::OR_EQUAL) => Some(ValueBinary::BitOr),
+            Some(TokenKind::XOR_EQUAL) => Some(ValueBinary::BitXor),
+            _ => None,
+        }
+        && let Some(AssignmentValue::Signal(receiver)) =
+            lower_value(db, bindings, file_id, binary.left())
+        && receiver == *target
+        && let Some(rhs) = lower_value(db, bindings, file_id, binary.right())
     {
-        relation.target_field = Some((signal, field));
-        relation.value = lower_value(db, bindings, file_id, binary.right());
+        // The receiver is read before each update. Restrict this expansion to
+        // whole objects so an indexed lvalue is never evaluated twice.
+        relation.value = Some(AssignmentValue::Binary(
+            op,
+            Box::new(AssignmentValue::Signal(receiver)),
+            Box::new(rhs),
+        ));
     }
     let mut seen = FxHashSet::default();
     relation.inputs.retain(|input| seen.insert(input.clone()));
     Some(relation)
+}
+
+/// Size the RHS once in the context of the complete concatenation, then
+/// project its bits onto the ordered, disjoint packed destinations. Retain
+/// the original multi-target relation when a shape or write order is unknown.
+fn packed_write_components(
+    db: &dyn WorkspaceSymbolIndexDb,
+    bindings: &GenericInterfaceTypes,
+    file_id: FileId,
+    binary: ast::BinaryExpression<'_>,
+    write: &AssignmentRelation,
+) -> Option<Vec<AssignmentRelation>> {
+    if !matches!(
+        write.kind,
+        AssignmentKind::Blocking | AssignmentKind::Nonblocking | AssignmentKind::Continuous
+    ) || !write.hierarchical_targets.is_empty()
+        || access::assignment_operator(binary) != Some(ReferenceCategory::WRITE)
+    {
+        return None;
+    }
+    let continuous = matches!(write.kind, AssignmentKind::Continuous);
+    if continuous {
+        let assign = ast::ContinuousAssign::cast(binary.syntax().parent()?)?;
+        if assign.delay().is_some() || assign.strength().is_some() {
+            return None;
+        }
+    }
+    let types = TypeSystem::new(db);
+    let mut pending = vec![lower_value(db, bindings, file_id, binary.left())?];
+    let mut parts = Vec::new();
+    let mut ranges = FxHashMap::<DefId, Vec<(i32, i32)>>::default();
+    let mut width = 0u32;
+    while let Some(part) = pending.pop() {
+        let (target, range) = match part {
+            AssignmentValue::Concat(children) => {
+                pending.extend(children.into_iter().rev());
+                continue;
+            }
+            AssignmentValue::Signal(signal) => (signal, None),
+            AssignmentValue::Select(signal, left, right) => (signal, Some([left, right])),
+            _ => return None,
+        };
+        if parts.len() >= 64 || !write.targets.contains(&target) {
+            return None;
+        }
+        let layout = types.literal_packed_range_of_def(target)?;
+        let [left, right] = range.unwrap_or(layout);
+        let (lo, hi) = (left.min(right), left.max(right));
+        let written = ranges.entry(target).or_default();
+        if lo < layout[0].min(layout[1])
+            || hi > layout[0].max(layout[1])
+            || (left != right && (left < right) != (layout[0] < layout[1]))
+            || written.iter().any(|&(first, last)| lo <= last && hi >= first)
+        {
+            return None;
+        }
+        written.push((lo, hi));
+        let size = left.abs_diff(right).checked_add(1)?;
+        width = width.checked_add(size)?;
+        if width > 4096 {
+            return None;
+        }
+        parts.push((target, range, size, types.packed_vector_is_two_state(target)?));
+    }
+    if parts.is_empty() || !write.targets.iter().all(|target| ranges.contains_key(target)) {
+        return None;
+    }
+    let rhs = lower_value(db, bindings, file_id, binary.right())?;
+    let packed = AssignmentValue::Cast(Some(width), false, false, Box::new(rhs));
+    let mut end = width as i32;
+    let mut result = Vec::with_capacity(parts.len());
+    for (target, range, size, two_state) in parts {
+        let left = end - 1;
+        end -= size as i32;
+        let slice = AssignmentValue::Slice(Box::new(packed.clone()), left, end);
+        let mut part = write.clone();
+        part.targets = vec![target];
+        part.target_range = range;
+        part.delay_free_continuous = continuous && undelayed_continuous_target(db, target, false);
+        part.value = Some(if two_state {
+            AssignmentValue::Cast(Some(size), false, true, Box::new(slice))
+        } else {
+            slice
+        });
+        result.push(part);
+    }
+    Some(result)
 }
 
 fn increment_operand(node: SyntaxNode<'_>) -> Option<ast::Expression<'_>> {
@@ -2337,6 +2820,37 @@ fn update_relation(
     Some(relation)
 }
 
+fn preceding_memory_guard(
+    db: &dyn WorkspaceSymbolIndexDb,
+    file_id: FileId,
+    node: SyntaxNode<'_>,
+) -> Option<FileRange> {
+    let call = ast::InvocationExpression::cast(node)?;
+    let name = crate::signature_help::system_identifier_of(call.left())?;
+    if !matches!(name.as_str(), "$readmemh" | "$readmemb") {
+        return None;
+    }
+    let statement = node.parent()?;
+    if statement.kind() != SyntaxKind::EXPRESSION_STATEMENT {
+        return None;
+    }
+    let block = ast::BlockStatement::cast(statement.parent()?)?;
+    if block.syntax().kind() != SyntaxKind::SEQUENTIAL_BLOCK_STATEMENT {
+        return None;
+    }
+    let mut previous = None;
+    for item in block.items().children() {
+        if item.syntax() == statement {
+            let guard = ast::ConditionalStatement::cast(previous?)?;
+            let (file_id, range) =
+                resolve_source_range(db, file_id.into(), guard.syntax().text_range()?)?;
+            return Some(FileRange { file_id, range });
+        }
+        previous = Some(item.syntax());
+    }
+    None
+}
+
 fn unresolved_effect_relation(
     db: &dyn WorkspaceSymbolIndexDb,
     bindings: &GenericInterfaceTypes,
@@ -2348,9 +2862,11 @@ fn unresolved_effect_relation(
 ) -> Option<AssignmentRelation> {
     let (location_file, range) = resolve_source_range(db, file_id.into(), node.text_range()?)?;
     let mut relation = AssignmentRelation {
+        primitive: None,
         kind,
         location: FileRange { file_id: location_file, range },
         process: None,
+        preceding_runtime_guard: preceding_memory_guard(db, file_id, node),
         macro_operator: None,
         latch_process: false,
         implicit_sensitivity_process: false,
@@ -2372,7 +2888,9 @@ fn unresolved_effect_relation(
         target_index: None,
         target_element_index: None,
         target_indexed_part: None,
-        has_unresolved_operands: true,
+        // Gate indexing can resolve a plain combinational device after
+        // collecting all terminals. Keep any lookup failures it encounters.
+        has_unresolved_operands: kind != AssignmentKind::Primitive,
         trigger_resolved: None,
         delay_free_continuous: false,
         continuous_drive_strength: None,
@@ -2382,6 +2900,7 @@ fn unresolved_effect_relation(
         continuous_delay_tuple: None,
         delayed_nonblocking_value: None,
         linear_write_order: None,
+        initial_offset_fs: None,
         initialization_at_start: false,
         unresolved_control_only: false,
         unresolved_effects: Vec::new(),
@@ -2459,21 +2978,120 @@ fn signing_system_cast(
         Some("$unsigned") => false,
         _ => return None,
     };
+    Some((signed, single_ordered_argument(invocation)?))
+}
+
+fn single_ordered_argument(invocation: ast::InvocationExpression<'_>) -> Option<ast::Expression<'_>> {
     let arguments = invocation.arguments()?;
     let mut arguments = arguments.parameters().children();
-    let ast::Argument::OrderedArgument(argument) = arguments.next()? else {
-        return None;
-    };
+    let argument = arguments.next()?;
     if arguments.next().is_some() {
         return None;
     }
+    ordered_argument(argument)
+}
+
+fn ordered_argument(argument: ast::Argument<'_>) -> Option<ast::Expression<'_>> {
+    let ast::Argument::OrderedArgument(argument) = argument else { return None };
     let ast::PropertyExpr::SimplePropertyExpr(property) = argument.expr() else {
         return None;
     };
     let ast::SequenceExpr::SimpleSequenceExpr(sequence) = property.expr() else {
         return None;
     };
-    sequence.repetition().is_none().then(|| (signed, sequence.expr()))
+    sequence.repetition().is_none().then(|| sequence.expr())
+}
+
+// Array queries read the declaration, not the current value of their operand.
+// Retain instance parameters symbolically so a width override survives the
+// file-level trace. Limit this to a single packed vector with known bounds.
+fn lower_shape_query(
+    db: &dyn WorkspaceSymbolIndexDb,
+    bindings: &GenericInterfaceTypes,
+    file_id: FileId,
+    invocation: ast::InvocationExpression<'_>,
+) -> Option<(AssignmentValue<DefId>, Vec<DefId>)> {
+    use AssignmentValue as Value;
+    let name = crate::signature_help::system_identifier_of(invocation.left())?;
+    let query = name.as_str();
+    let integer = |n: i32| Value::Literal(format!("{n:032b}"), true);
+    if query == "$clog2" {
+        if let Some(ast::Expression::Name(ast::Name::IdentifierName(argument))) =
+            single_ordered_argument(invocation)
+            && let Some(def) = identifier_def(db, bindings, file_id, argument)
+            && parameter_declarator(db, def).is_some()
+            && def.declaration_origin(db).container_id(db).module_kind(db) != Some(ModuleKind::Package)
+        {
+            // The instance can override the argument after the file trace.
+            return Some((Value::Unary(ValueUnary::Clog2, Box::new(Value::Signal(def))), vec![def]));
+        }
+        let call = ast::Expression::InvocationExpression(invocation);
+        let expr = SemanticsImpl::new(db).resolve_expr(file_id.into(), call)?;
+        let value = i32::try_from(packed_bound(db, expr, 32, &mut 1024)?).ok()?;
+        return Some((integer(value), Vec::new()));
+    }
+    if !matches!(query, "$high" | "$low" | "$left" | "$right" | "$bits" | "$size") {
+        return None;
+    }
+    let ast::Expression::Name(ast::Name::IdentifierName(argument)) = single_ordered_argument(invocation)? else {
+        return None;
+    };
+    let def = identifier_def(db, bindings, file_id, argument)?;
+    let types = TypeSystem::new(db);
+    if query == "$bits" && types.packed_dimension_count_of_def(def) == Some(0) {
+        return Some((integer(1), Vec::new()));
+    }
+    let [left, right] = types.single_packed_bounds(def)?;
+    let parameters = std::cell::RefCell::new(Vec::new());
+    let bound = |expr: OwnerRef<ExprId>| {
+        if let Some(value) = packed_bound(db, expr, 32, &mut 1024) {
+            return Some(integer(i32::try_from(value).ok()?));
+        }
+        let file = expr.cont_id.file(db);
+        if file != file_id.into() {
+            return None;
+        }
+        let source = db.body_with_source_map(expr.cont_id).source_map().expr_srcs.hir_to_src(expr.value)?;
+        let tree = db.parse(file);
+        let node = db.ast_id_map(file).node(source, &tree)?;
+        // Do not recurse through declarations such as $bits(other_vector).
+        if node.elem_preorder().enumerate().any(|(i, event)| {
+            i > 512 || matches!(event, WalkEvent::Enter(SyntaxElement::Node(n))
+                if ast::InvocationExpression::cast(n).is_some())
+        }) {
+            return None;
+        }
+        let value = lower_value_at_depth(db, bindings, file_id, ast::Expression::cast(node)?, 0, ValueContext::Index)?;
+        let value = value.try_map(&|parameter| {
+            parameter_declarator(db, parameter)?;
+            let mut seen = parameters.borrow_mut();
+            if !seen.contains(&parameter) {
+                seen.push(parameter);
+            }
+            Some(parameter)
+        })?;
+        Some(Value::Cast(Some(32), true, false, Box::new(value)))
+    };
+    let result = match query {
+        "$left" => bound(left)?,
+        "$right" => bound(right)?,
+        _ => {
+            let (a, b) = (bound(left)?, bound(right)?);
+            let binary = |op, a, b| Value::Binary(op, Box::new(a), Box::new(b));
+            let descending = binary(ValueBinary::Greater, a.clone(), b.clone());
+            let (yes, no) = match query {
+                "$high" => (a, b),
+                "$low" => (b, a),
+                _ => {
+                    let size = |a, b| binary(ValueBinary::Add, binary(ValueBinary::Subtract, a, b), integer(1));
+                    (size(a.clone(), b.clone()), size(b, a))
+                }
+            };
+            let conditional = Value::Conditional(Box::new(descending), Box::new(yes), Box::new(no));
+            Value::Cast(Some(32), true, false, Box::new(conditional))
+        }
+    };
+    Some((result, parameters.into_inner()))
 }
 
 fn lower_value(
@@ -2482,7 +3100,29 @@ fn lower_value(
     file_id: FileId,
     expression: ast::Expression<'_>,
 ) -> Option<AssignmentValue<DefId>> {
-    lower_value_at_depth(db, bindings, file_id, expression, 0, false)
+    lower_value_at_depth(db, bindings, file_id, expression, 0, ValueContext::Runtime)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueContext {
+    Runtime,
+    Index,
+    Generate,
+}
+
+fn generate_constant(db: &dyn WorkspaceSymbolIndexDb, def: DefId) -> Option<AssignmentValue<DefId>> {
+    let origin = def.declaration_origin(db);
+    if matches!(origin.loc(db), DefOriginLoc::EnumMember { .. }) {
+        let value = trace_enum_value(db, def)?;
+        return Some(AssignmentValue::Literal(value.bits, value.signed));
+    }
+    if origin.container_id(db).module_kind(db) != Some(ModuleKind::Package) {
+        return None;
+    }
+    let value = package_parameter_value(db, def, 32, &mut 1024)?;
+    let width = value.width;
+    let bits = value.bits_at(width)?;
+    Some(AssignmentValue::Literal(format!("{bits:0width$b}"), value.signed))
 }
 
 fn lower_value_at_depth(
@@ -2491,13 +3131,13 @@ fn lower_value_at_depth(
     file_id: FileId,
     expression: ast::Expression<'_>,
     depth: usize,
-    interface_index: bool,
+    context: ValueContext,
 ) -> Option<AssignmentValue<DefId>> {
     if depth >= 32 {
         return None;
     }
     use ast::{Expression, Name, PrimaryExpression};
-    let lower = |expr| lower_value_at_depth(db, bindings, file_id, expr, depth + 1, interface_index);
+    let lower = |expr| lower_value_at_depth(db, bindings, file_id, expr, depth + 1, context);
     let boxed = |expr| lower(expr).map(Box::new);
     match expression {
         Expression::Name(Name::IdentifierName(name)) => {
@@ -2506,15 +3146,22 @@ fn lower_value_at_depth(
             if let Some(index) = generate_index(db, token, definition.as_ref()) {
                 return Some(AssignmentValue::GenerateIndex(index));
             }
-            identifier_def(db, bindings, file_id, name).map(AssignmentValue::Signal)
+            let def = identifier_def(db, bindings, file_id, name)?;
+            if context == ValueContext::Generate && let Some(value) = generate_constant(db, def) {
+                return Some(value);
+            }
+            Some(AssignmentValue::Signal(def))
         }
         Expression::Name(Name::ScopedName(name)) => {
-            if name.separator()?.kind() != TokenKind::DOT {
-                return None;
-            }
             let Name::IdentifierName(component) = name.right() else { return None };
             let token =
                 SyntaxTokenWithParent { parent: component.syntax(), tok: component.identifier()? };
+            if name.separator()?.kind() == TokenKind::DOUBLE_COLON && context == ValueContext::Generate {
+                return generate_constant(db, data_def(db, bindings, file_id, token)?);
+            }
+            if name.separator()?.kind() != TokenKind::DOT {
+                return None;
+            }
             if virtual_interface_access(db, file_id, token).is_some() {
                 return None;
             }
@@ -2526,16 +3173,28 @@ fn lower_value_at_depth(
             if let Some((_, parts)) = compound_interface_operand(db, bindings, file_id, token) {
                 return Some(AssignmentValue::Concat(parts.into_iter().enumerate().map(
                     |(component, (signal, range))| {
-                        AssignmentValue::ScopedComponent(signal, offset, component as u32, range)
+                        AssignmentValue::ScopedComponent(signal, offset, component as u32, range.fixed())
                     },
                 ).collect()));
             }
             let def = data_def(db, bindings, file_id, token)?;
             if def.kind(db) == hir_def::symbol::DefKind::StructMember {
-                return None;
+                let Name::IdentifierName(base) = name.left() else { return None };
+                let receiver = identifier_def(db, bindings, file_id, base)?;
+                let mut remaining = 1024;
+                let ([left, right], signed) = TypeSystem::new(db)
+                    .packed_member_range_with(receiver, def, |expr| {
+                        packed_bound(db, expr, 32, &mut remaining)
+                    })?;
+                let selected = AssignmentValue::Select(receiver, left, right);
+                return Some(if signed {
+                    AssignmentValue::Cast(None, true, false, Box::new(selected))
+                } else {
+                    selected
+                });
             }
             let selection = interface_operand(db, bindings, file_id, token)
-                .and_then(|operand| operand.range);
+                .and_then(|operand| operand.selection.fixed());
             Some(match selection {
                 Some([left, right]) => AssignmentValue::ScopedSelect(def, offset, left, right),
                 None => AssignmentValue::ScopedSignal(def, offset),
@@ -2550,8 +3209,10 @@ fn lower_value_at_depth(
             let selectors = name.selectors().children().map(|select| select.selector())
                 .collect::<Option<Vec<_>>>()?;
             let types = TypeSystem::new(db);
-            if let Some(count) = types.packed_dimension_count_of_def(def).filter(|count| *count > 1) {
-                if selectors.is_empty() || selectors.len() > count {
+            let count = types.packed_dimension_count_of_def(def)
+                .or_else(|| packed_enum_array(db, def).map(|_| 2));
+            if count.is_some_and(|count| count > 1) || count.is_none() && named_packed_array(db, def) {
+                if selectors.is_empty() || count.is_some_and(|count| selectors.len() > count) {
                     return None;
                 }
                 let (last, prefix) = selectors.split_last()?;
@@ -2605,7 +3266,7 @@ fn lower_value_at_depth(
         }
         Expression::PrimaryExpression(PrimaryExpression::LiteralExpression(literal)) => {
             let token = literal.literal()?;
-            if interface_index && token.kind() == TokenKind::INTEGER_LITERAL {
+            if context != ValueContext::Runtime && token.kind() == TokenKind::INTEGER_LITERAL {
                 let value = i32::try_from(token.int()?.get_single_word()?).ok()?;
                 return Some(AssignmentValue::Literal(format!("{value:032b}"), true));
             }
@@ -2627,6 +3288,12 @@ fn lower_value_at_depth(
             Some(AssignmentValue::Concat(
                 concat.expressions().children().map(lower).collect::<Option<_>>()?,
             ))
+        }
+        Expression::PrimaryExpression(PrimaryExpression::MultipleConcatenationExpression(repeat)) => {
+            let count = boxed(repeat.expression())?;
+            let parts = repeat.concatenation().expressions().children()
+                .map(lower).collect::<Option<Vec<_>>>()?;
+            Some(AssignmentValue::BoundRepeat(count, Box::new(AssignmentValue::Concat(parts))))
         }
         Expression::CastExpression(cast) => {
             let ast::DataType::IntegerType(ty) = cast.left().as_data_type()? else {
@@ -2666,6 +3333,17 @@ fn lower_value_at_depth(
             Some(AssignmentValue::Cast(None, signed, false, boxed(inner)?))
         }
         Expression::InvocationExpression(invocation) => {
+            if let Some((query, _)) = lower_shape_query(db, bindings, file_id, invocation) {
+                return Some(query);
+            }
+            if let Some((value, _)) = lookup::lower_enum_function(db, bindings, file_id, invocation) {
+                return Some(value);
+            }
+            if context == ValueContext::Generate
+                && let Some(value) = lookup::lower_generate_reduction(db, bindings, file_id, invocation)
+            {
+                return Some(value);
+            }
             let (signed, inner) = signing_system_cast(invocation)?;
             Some(AssignmentValue::Cast(None, signed, false, boxed(inner)?))
         }
@@ -2683,6 +3361,9 @@ fn lower_value_at_depth(
             Some(AssignmentValue::Unary(op, boxed(unary.operand())?))
         }
         Expression::BinaryExpression(binary) => {
+            if binary.operator_token()?.kind() == TokenKind::DOUBLE_STAR {
+                return lookup::power_of_two(binary, lower);
+            }
             let op = match binary.operator_token()?.kind() {
                 TokenKind::AND => ValueBinary::BitAnd,
                 TokenKind::OR => ValueBinary::BitOr,
@@ -2874,7 +3555,7 @@ fn generate_case_match(
     case: ast::CaseGenerate<'_>,
 ) -> Option<GenerateCaseMatch> {
     let lower = |expression| {
-        let value = lower_value_at_depth(db, bindings, file_id, expression, 0, true)?;
+        let value = lower_value_at_depth(db, bindings, file_id, expression, 0, ValueContext::Generate)?;
         let supported = match &value {
             AssignmentValue::Literal(..) | AssignmentValue::GenerateIndex(_) => true,
             AssignmentValue::Unary(ValueUnary::Negate, operand) => {
@@ -2903,6 +3584,60 @@ fn generate_case_match(
         }
     }
     (!labels.is_empty()).then_some(GenerateCaseMatch { selector, labels })
+}
+
+fn generate_parameter_dimensions(
+    db: &dyn WorkspaceSymbolIndexDb,
+    def: DefId,
+) -> Option<Vec<[i32; 2]>> {
+    if let Some((outer, inner)) = packed_enum_array(db, def) {
+        return Some(vec![outer?, inner]);
+    }
+    let types = TypeSystem::new(db);
+    if let Some(dimensions) = types.literal_packed_dimensions_of_def(def) {
+        return Some(dimensions);
+    }
+    let [left, right] = types.single_packed_bounds(def)?;
+    let mut remaining = 1024;
+    Some(vec![[
+        i32::try_from(packed_bound(db, left, 32, &mut remaining)?).ok()?,
+        i32::try_from(packed_bound(db, right, 32, &mut remaining)?).ok()?,
+    ]])
+}
+
+fn generate_condition(
+    db: &dyn WorkspaceSymbolIndexDb,
+    bindings: &GenericInterfaceTypes,
+    file_id: FileId,
+    expression: ast::Expression<'_>,
+) -> Option<(AssignmentValue<usize>, Vec<GenerateParameter>)> {
+    let value = lower_value_at_depth(db, bindings, file_id, expression, 0, ValueContext::Generate)?;
+    let parameters = std::cell::RefCell::new(Vec::new());
+    let slots = std::cell::RefCell::new(FxHashMap::default());
+    let condition = value.try_map(&|def| {
+        if let Some(id) = slots.borrow().get(&def) {
+            return Some(*id);
+        }
+        let (decl, _) = parameter_declarator(db, def)?;
+        if decl.cont_id.module_kind(db) == Some(ModuleKind::Package) {
+            return None;
+        }
+        let mut parameters = parameters.borrow_mut();
+        let id = parameters.len();
+        if id >= 32 {
+            return None;
+        }
+        let source = def.declaration_origin(db).name_range(db)?;
+        let (file_id, range) = resolve_source_range(db, source.file_id, source.value)?;
+        parameters.push(GenerateParameter {
+            name: def.name(db)?.to_string(),
+            declaration: FileRange { file_id, range },
+            packed_dimensions: generate_parameter_dimensions(db, def),
+        });
+        slots.borrow_mut().insert(def, id);
+        Some(id)
+    })?;
+    Some((condition, parameters.into_inner()))
 }
 
 fn enclosing_generate_branches(
@@ -2937,19 +3672,39 @@ fn enclosing_generate_branches(
         if let Some(condition) = ast::IfGenerate::cast(ancestor) {
             let first = label(condition.block().syntax());
             let otherwise = condition.else_clause();
-            let second = otherwise.and_then(|part| label(part.clause().syntax()));
             let in_first = child == condition.block().syntax();
-            let (selected, alternative) =
-                if in_first { (first, second) } else { (second, first) };
-            branches.push(GenerateBranch {
-                selected,
-                alternatives: alternative.into_iter().collect(),
-                lone_if_condition: (in_first && otherwise.is_none()).then(|| {
-                    lower_value_at_depth(db, bindings, file_id, condition.condition(), 0, true)?
-                        .try_map(&|_| None)
-                }).flatten(),
-                ..GenerateBranch::default()
-            });
+            let mut next = otherwise.map(|part| part.clause().syntax());
+            // A direct `else if` introduces no intervening generate scope.
+            // Only an explicit enclosing block creates another path segment.
+            if !in_first && next.and_then(ast::IfGenerate::cast).is_some()
+                && let Some(inner) = branches.last_mut()
+            {
+                inner.alternatives.extend(first);
+            } else {
+                let mut branch = GenerateBranch::default();
+                if in_first {
+                    branch.selected = first;
+                    while let Some(nested) = next.and_then(ast::IfGenerate::cast) {
+                        branch.alternatives.extend(label(nested.block().syntax()));
+                        next = nested.else_clause().map(|part| part.clause().syntax());
+                    }
+                    branch.alternatives.extend(next.and_then(label));
+                    if let Some((condition, parameters)) =
+                        generate_condition(db, bindings, file_id, condition.condition())
+                    {
+                        if otherwise.is_none() {
+                            branch.lone_if_condition = Some(condition);
+                        } else {
+                            branch.selected_if_condition = Some(condition);
+                        }
+                        branch.condition_parameters = parameters;
+                    }
+                } else {
+                    branch.selected = next.and_then(label);
+                    branch.alternatives.extend(first);
+                }
+                branches.push(branch);
+            }
         }
         if let Some(case) = ast::CaseGenerate::cast(ancestor) {
             let mut branch = GenerateBranch::default();
@@ -2966,14 +3721,23 @@ fn enclosing_generate_branches(
             branches.push(branch);
         }
         if let Some(generate) = ast::LoopGenerate::cast(ancestor) {
-            branches.push(GenerateBranch {
+            let mut branch = GenerateBranch {
                 selected: label(child),
                 loop_scope: true,
                 loop_variable: generate
                     .identifier()
                     .map(|token| token.raw_text().trim().to_owned()),
                 ..GenerateBranch::default()
-            });
+            };
+            if let Some(initial) = lower_value_at_depth(db, bindings, file_id, generate.initial_expr(), 0, ValueContext::Generate)
+                .as_ref().and_then(packed_literal_coordinate)
+                && let Some((condition, parameters)) =
+                    generate_condition(db, bindings, file_id, generate.stop_expr())
+            {
+                branch.loop_test = Some(GenerateLoopTest { initial, condition });
+                branch.condition_parameters = parameters;
+            }
+            branches.push(branch);
         }
         child = ancestor;
     }
@@ -3163,6 +3927,15 @@ fn collect_enclosing_controls(
                     relation,
                 );
             }
+            if let Some((variable, bounds)) =
+                procedural_loop_index(db, bindings, file_id, ancestor, child, relation)
+            {
+                for input in &mut relation.inputs {
+                    if input.signal == variable {
+                        input.loop_index = Some(bounds);
+                    }
+                }
+            }
             if let Some((file_id, range)) = ancestor
                 .text_range()
                 .and_then(|range| resolve_source_range(db, file_id.into(), range))
@@ -3197,6 +3970,7 @@ fn collect_enclosing_controls(
         } else if let Some(timing) = ast::TimingControlStatement::cast(ancestor) {
             let control = timing.timing_control();
             match control {
+                ast::TimingControl::Delay(_) if relation.initial_offset_fs.is_some() => None,
                 ast::TimingControl::EventControl(_)
                 | ast::TimingControl::EventControlWithExpression(_) => {
                     collect_trigger_inputs(db, bindings, file_id, control.syntax(), relation);
@@ -3256,6 +4030,162 @@ fn preceding_standalone_wait<'a>(
         }
     }
     None
+}
+
+fn unit_step_for_header(
+    db: &dyn WorkspaceSymbolIndexDb,
+    bindings: &GenericInterfaceTypes,
+    file_id: FileId,
+    stmt: ast::ForLoopStatement<'_>,
+    context: ValueContext,
+) -> Option<(DefId, i32, AssignmentValue<DefId>)> {
+    let mut initializers = stmt.initializers().children();
+    let variable = ast::ForVariableDeclaration::cast(initializers.next()?.syntax())?;
+    let ty = ast::IntegerType::cast(variable.type_()?.syntax())?;
+    if initializers.next().is_some() || !matches!(ty, ast::IntegerType::IntType(_))
+        || ty.dimensions().children().next().is_some()
+    {
+        return None;
+    }
+    let declaration = variable.declarator();
+    let token = SyntaxTokenWithParent { parent: declaration.syntax(), tok: declaration.name()? };
+    let DefinitionClass::Definition(index) =
+        DefinitionClass::resolve(db, file_id.into(), token).unique()?
+    else {
+        return None;
+    };
+    let lower = |expr| lower_value_at_depth(db, bindings, file_id, expr, 0, context);
+    let start = packed_literal_coordinate(&lower(declaration.initializer()?.expr())?)?;
+    let test = ast::BinaryExpression::cast(stmt.stop_expr()?.syntax())?;
+    if test.operator_token()?.kind() != TokenKind::LESS_THAN
+        || lower(test.left())? != AssignmentValue::Signal(index)
+    {
+        return None;
+    }
+    let mut steps = stmt.steps().children();
+    let step = steps.next()?.syntax();
+    let operator = ast::PostfixUnaryExpression::cast(step).and_then(|expr| expr.operator_token())
+        .or_else(|| ast::PrefixUnaryExpression::cast(step)?.operator_token())?;
+    if start < 0 || steps.next().is_some()
+        || operator.kind() != TokenKind::DOUBLE_PLUS
+        || lower(increment_operand(step)?)? != AssignmentValue::Signal(index)
+    {
+        return None;
+    }
+    Some((index, start, lower(test.right())?))
+}
+
+// A word or lane can constrain a loop-local index even when the simulator
+// never dumped it. Keep the execution frontier: a bound is not a callback.
+fn procedural_loop_index(
+    db: &dyn WorkspaceSymbolIndexDb,
+    bindings: &GenericInterfaceTypes,
+    file_id: FileId,
+    node: SyntaxNode<'_>,
+    child: SyntaxNode<'_>,
+    relation: &AssignmentRelation,
+) -> Option<(DefId, ProceduralLoopIndex<DefId>)> {
+    let stmt = ast::ForLoopStatement::cast(node)?;
+    if child != stmt.statement().syntax()
+        || !matches!(relation.kind, AssignmentKind::Blocking | AssignmentKind::Nonblocking)
+        || relation.targets.len() != 1
+    {
+        return None;
+    }
+    let (index, start, upper) =
+        unit_step_for_header(db, bindings, file_id, stmt, ValueContext::Runtime)?;
+    if relation.targets.contains(&index) { return None; }
+    // A cast to int is lossless for the nonnegative i32 bounds accepted here.
+    // Carry the actual parameter identity to the instance binder.
+    let upper = match &upper {
+        AssignmentValue::Cast(Some(32), true, true, value) => value.as_ref(),
+        value => value,
+    };
+    let bounds = match upper {
+        AssignmentValue::Signal(def) if parameter_declarator(db, *def).is_some() => {
+            ProceduralLoopIndex::Parameter { start, end_parameter: *def }
+        }
+        _ => {
+            let end_exclusive = packed_literal_coordinate(upper)?;
+            if start >= end_exclusive { return None }
+            ProceduralLoopIndex::Fixed { start, end_exclusive }
+        }
+    };
+    // The counter cannot change within the body. A pure lookup is safe,
+    // and complementary branches may each assign the very same lvalue.
+    let mut writes = 0;
+    for (count, event) in child.node_preorder().enumerate() {
+        let WalkEvent::Enter(item) = event else { continue };
+        if count > 512 || increment_operand(item).is_some() || ast::Declarator::cast(item).is_some()
+            || ast::Statement::cast(item).is_some() && !matches!(
+                item.kind(),
+                SyntaxKind::SEQUENTIAL_BLOCK_STATEMENT
+                    | SyntaxKind::CONDITIONAL_STATEMENT
+                    | SyntaxKind::EXPRESSION_STATEMENT
+            )
+        {
+            return None;
+        }
+        if let Some(call) = ast::InvocationExpression::cast(item) {
+            lookup::lower_enum_function(db, bindings, file_id, call)?;
+        }
+        if let Some(binary) = ast::BinaryExpression::cast(item)
+            && access::assignment_operator(binary).is_some()
+        {
+            writes += 1;
+        }
+    }
+    if writes == 2
+        && let Some(conditional) = single_statement(child).and_then(ast::ConditionalStatement::cast)
+    {
+        let target = |clause| {
+            let statement = ast::ExpressionStatement::cast(single_statement(clause)?)?;
+            let binary = ast::BinaryExpression::cast(statement.expr().syntax())?;
+            access::assignment_operator(binary)?;
+            lower_value(db, bindings, file_id, binary.left())
+        };
+        if target(conditional.statement().syntax())? != target(conditional.else_clause()?.clause().syntax())? {
+            return None;
+        }
+    } else if writes > 1 {
+        // Several independent outputs may use the same loop counter. Require
+        // one direct indexed write per receiver and no reads of those outputs.
+        let block = ast::BlockStatement::cast(child)?;
+        let mut receivers = FxHashSet::default();
+        let mut values = Vec::new();
+        for item in block.items().children() {
+            let statement = ast::ExpressionStatement::cast(item.syntax())?;
+            let binary = ast::BinaryExpression::cast(statement.expr().syntax())?;
+            if access::assignment_operator(binary)? != ReferenceCategory::WRITE {
+                return None;
+            }
+            let target = match lower_value(db, bindings, file_id, binary.left())? {
+                AssignmentValue::BitSelect(target, selector)
+                    if *selector == AssignmentValue::Signal(index) => target,
+                AssignmentValue::PackedIndexedSelect(target, selectors)
+                    if selectors == [AssignmentValue::Signal(index)] => target,
+                _ => return None,
+            };
+            if target == index || !receivers.insert(target) {
+                return None;
+            }
+            values.push(lower_value(db, bindings, file_id, binary.right())?);
+        }
+        if receivers.len() != writes { return None }
+        for value in values {
+            value.try_map(&|signal| (!receivers.contains(&signal)).then_some(signal))?;
+        }
+    } else if writes != 1 {
+        return None;
+    }
+    Some((index, bounds))
+}
+
+fn single_statement(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    let Some(block) = ast::BlockStatement::cast(node) else { return Some(node) };
+    let mut items = block.items().children();
+    let single = items.next()?.syntax();
+    items.next().is_none().then_some(single)
 }
 
 fn procedural_loop_condition<'a>(
@@ -3587,7 +4517,7 @@ fn lower_guard(
                 TokenKind::DOUBLE_AND => GuardExpression::And,
                 TokenKind::DOUBLE_OR => GuardExpression::Or,
                 _ => {
-                    return lower_value_at_depth(db, bindings, file_id, expression, depth, false)
+                    return lower_value_at_depth(db, bindings, file_id, expression, depth, ValueContext::Runtime)
                         .map(GuardExpression::Value);
                 }
             };
@@ -3602,7 +4532,7 @@ fn lower_guard(
         {
             lower_guard(db, bindings, file_id, expr.operand(), depth + 1)
         }
-        _ => lower_value_at_depth(db, bindings, file_id, expression, depth, false).map(GuardExpression::Value),
+        _ => lower_value_at_depth(db, bindings, file_id, expression, depth, ValueContext::Runtime).map(GuardExpression::Value),
     }
 }
 
@@ -3634,7 +4564,7 @@ fn generate_index(
             break;
         }
         if let Some(generate) = ast::LoopGenerate::cast(parent)
-            && generate.block().syntax() == child
+            && (generate.block().syntax() == child || generate.stop_expr().syntax() == child)
             && generate.identifier().is_some_and(|id| id.raw_text().trim() == name)
         {
             return Some(name.to_owned());
@@ -3666,10 +4596,60 @@ fn trace_definition(
     if !resolved.is_unresolved() {
         return resolved.unique();
     }
-    let operand = interface_operand(db, bindings, file_id, token)?;
-    let members = resolve_interface_members(db, bindings, operand.formal, &operand.member)?;
-    let [(definition, _)] = members.as_slice() else { return None; };
-    Some(DefinitionClass::Definition(*definition))
+    if let Some(operand) = interface_operand(db, bindings, file_id, token) {
+        let members = resolve_interface_members(db, bindings, operand.formal, &operand.member)?;
+        let [(definition, _)] = members.as_slice() else { return None; };
+        return Some(DefinitionClass::Definition(*definition));
+    }
+    sibling_definition(db, file_id, token).map(DefinitionClass::Definition)
+}
+
+// Resolve a short upward XMR only when lexical resolution failed and all
+// possible parents select the same declaration. The elaborated database
+// subsequently chooses the physical instance for each access.
+fn sibling_definition(
+    db: &dyn WorkspaceSymbolIndexDb,
+    file_id: FileId,
+    token: SyntaxTokenWithParent<'_>,
+) -> Option<DefId> {
+    use hir_def::{pathres, symbol::{DefKind, NameContext}};
+    let name = ast::ScopedName::cast(token.parent.parent()?)?;
+    let (member, _, qualifier) = dotted_reference(name.syntax())?;
+    let qualifier = qualifier?;
+    let ast::Name::IdentifierName(left) = name.left() else { return None };
+    let is_member = name.right().syntax() == token.parent;
+    if is_member {
+        let prefix = SyntaxTokenWithParent { parent: left.syntax(), tok: left.identifier()? };
+        if !DefinitionClass::resolve(db, file_id.into(), prefix).is_unresolved() {
+            return None;
+        }
+    }
+    let module = syntax::SyntaxAncestors::start_from(token.parent)
+        .find_map(ast::ModuleDeclaration::cast)?;
+    let module = hir_def::lower_ident_opt(module.name())?;
+    let hierarchy = trace_hierarchy(db);
+    let parents = hierarchy.parents.get(&module)?;
+    let units = db.unit_index();
+    units.module_ids(&module).unique()?;
+    let path = [qualifier, member];
+    let mut result = None;
+    for parent in parents {
+        let owner = units.module_ids(parent).unique()?;
+        let instance = pathres::resolve_name(db, owner, &path[0], NameContext::Value).unique()?;
+        if instance.kind(db) != DefKind::Instance {
+            return None;
+        }
+        let target = if is_member {
+            pathres::resolve_path(db, owner, &path, NameContext::Value).unique()?
+        } else {
+            instance
+        };
+        if result.is_some_and(|previous| previous != target) {
+            return None;
+        }
+        result = Some(target);
+    }
+    result
 }
 
 fn interface_operand(
@@ -3715,7 +4695,7 @@ fn interface_operand(
         if index.is_none() {
             // Only elaboration constants can select an interface array element.
             index_expression = Some(
-                lower_value_at_depth(db, bindings, file_id, selector, 0, true)?
+                lower_value_at_depth(db, bindings, file_id, selector, 0, ValueContext::Index)?
                     .try_map(&|definition| (definition.kind(db) == hir_def::symbol::DefKind::Param).then_some(definition))?,
             );
         }
@@ -3724,12 +4704,12 @@ fn interface_operand(
         Some(index) => format!("{formal_name}[{index}].{member}"),
         None => format!("{formal_name}.{member}"),
     };
-    let range = resolve_interface_members(db, bindings, formal, &member)
-        .and_then(|members| match members.as_slice() {
+    let selection = resolve_interface_members(db, bindings, formal, &member)
+        .map_or(ModportSelection::Whole, |members| match members.as_slice() {
             [(_, range)] => *range,
-            _ => None,
+            _ => ModportSelection::Whole,
         });
-    Some(InterfaceOperand { formal, member, path, index, index_expression, range, component: None })
+    Some(InterfaceOperand { formal, member, path, index, index_expression, selection, component: None })
 }
 
 fn compound_interface_operand(
@@ -3737,7 +4717,7 @@ fn compound_interface_operand(
     bindings: &GenericInterfaceTypes,
     file_id: FileId,
     token: SyntaxTokenWithParent<'_>,
-) -> Option<(InterfaceOperand, Vec<(DefId, Option<[i32; 2]>)>)> {
+) -> Option<(InterfaceOperand, Vec<(DefId, ModportSelection)>)> {
     let operand = interface_operand(db, bindings, file_id, token)?;
     let parts = resolve_interface_members(db, bindings, operand.formal, &operand.member)?;
     (parts.len() > 1 && parts.iter().all(|(def, _)| access::is_data_definition(db, *def)))
@@ -3841,8 +4821,14 @@ fn collect_operands(
             && crate::signature_help::system_identifier_of(invocation.left())
                 .is_some_and(|name| registered_system_call(db, file_id, &name))
     });
+    let primitive_output = collect_targets && relation.kind == AssignmentKind::Primitive;
     let classify = |signal: DefId, token: SyntaxTokenWithParent<'_>| {
         let mut category = access::classify(db, file_id, signal, token, &ReferenceContext::Plain);
+        // Each pass direction has a separate relation. Its own target is
+        // read by the reverse relation, not by this one. Keep index reads.
+        if primitive_output && category.contains(ReferenceCategory::WRITE) {
+            category.remove(ReferenceCategory::READ);
+        }
         if let Some(call) = external_call
             && matches!(
                 signal.kind(db),
@@ -3859,7 +4845,14 @@ fn collect_operands(
         }
         category
     };
+    let mut summarized_call = None;
     for event in root.elem_preorder() {
+        if let Some(query) = summarized_call {
+            if event == WalkEvent::Leave(SyntaxElement::Node(query)) {
+                summarized_call = None;
+            }
+            continue;
+        }
         if let WalkEvent::Enter(SyntaxElement::Node(node)) = event
             && increment_operand(node).is_some()
         {
@@ -3877,6 +4870,28 @@ fn collect_operands(
             && let Some(invocation) = ast::InvocationExpression::cast(node)
         {
             if signing_system_cast(invocation).is_some() {
+                continue;
+            }
+            if let Some((_, inputs)) = lower_shape_query(db, bindings, file_id, invocation)
+                .or_else(|| lookup::lower_enum_function(db, bindings, file_id, invocation))
+                && let Some((file_id, range)) =
+                    node.text_range().and_then(|range| resolve_source_range(db, hir_file, range))
+            {
+                summarized_call = Some(node);
+                for signal in inputs {
+                    relation.inputs.push(AssignmentInput {
+                        signal,
+                        kind,
+                        location: FileRange { file_id, range },
+                        loop_index: None,
+                        read_bit: None,
+                        trigger_qualifier: None,
+                        hierarchical: false,
+                        hierarchical_path: None,
+                        hierarchical_indices: Vec::new(),
+                        interface_operand: None,
+                    });
+                }
                 continue;
             }
             let system_name = crate::signature_help::system_identifier_of(invocation.left());
@@ -3934,7 +4949,7 @@ fn collect_operands(
             for (component, (signal, range)) in parts.into_iter().enumerate() {
                 let mut operand = operand.clone();
                 operand.component = Some([component as u32, count]);
-                operand.range = range;
+                operand.selection = range;
                 if collect_targets && category.contains(ReferenceCategory::WRITE) {
                     if !relation.targets.contains(&signal) {
                         relation.targets.push(signal);
@@ -3946,7 +4961,7 @@ fn collect_operands(
                 }
                 if category.contains(ReferenceCategory::READ) {
                     relation.inputs.push(AssignmentInput {
-                        signal, kind, trigger_qualifier: None, location, hierarchical: true, hierarchical_path: None,
+                        signal, kind, loop_index: None, read_bit: None, trigger_qualifier: None, location, hierarchical: true, hierarchical_path: None,
                         hierarchical_indices: Vec::new(),
                         interface_operand: Some(operand),
                     });
@@ -3970,6 +4985,19 @@ fn collect_operands(
             continue;
         }
         let category = classify(signal, token);
+        // A field declaration is shared by every object of this type. Keep
+        // the actual receiver as the graph vertex, never a net named after
+        // the member in the surrounding module.
+        if signal.kind(db) == hir_def::symbol::DefKind::StructMember
+            && let Some(name) = token.parent.parent().and_then(ast::ScopedName::cast)
+            && name.right().syntax() == token.parent
+            && let ast::Name::IdentifierName(base) = name.left()
+            && let Some(receiver) = identifier_def(db, bindings, file_id, base)
+            && (relation.targets.contains(&receiver)
+                || relation.inputs.iter().any(|input| input.signal == receiver))
+        {
+            continue;
+        }
         let writes_target = collect_targets
             && category.contains(ReferenceCategory::WRITE)
             && !syntax::SyntaxAncestors::start_from(token.parent)
@@ -4010,8 +5038,10 @@ fn collect_operands(
             && let Some(location) = location()
         {
             relation.inputs.push(AssignmentInput {
+                loop_index: None,
                 signal,
                 kind,
+                read_bit: None,
                 trigger_qualifier: None,
                 location,
                 hierarchical,
@@ -4047,7 +5077,7 @@ fn hierarchical_scopes(
                 if let Some(value) = interface_array_index(index) {
                     return Some((format!("{}[{value}]", ident.as_str()), None));
                 }
-                let expression = lower_value_at_depth(db, bindings, file_id, index, 0, true)?
+                let expression = lower_value_at_depth(db, bindings, file_id, index, 0, ValueContext::Index)?
                     .try_map(&|def| (def.kind(db) == hir_def::symbol::DefKind::Param).then_some(def))?;
                 Some((format!("{}[?]", ident.as_str()), Some(expression)))
             }
@@ -4151,8 +5181,10 @@ fn collect_subroutine_reads(
         pending.extend(access.callees.iter().copied());
         relation.inputs.extend(access.reads.iter().filter_map(|&(signal, location)| {
             reads.insert((signal, location)).then_some(AssignmentInput {
+                loop_index: None,
                 signal,
                 kind,
+                read_bit: None,
                 trigger_qualifier: None,
                 location,
                 hierarchical: false,
@@ -4225,6 +5257,93 @@ fn local_subroutine_access(
 mod tests {
     use super::*;
     use crate::test_utils::{position, setup_marked_with_path, strip_markers};
+
+    #[test]
+    fn projects_nested_concatenation_writes_before_traversing_drivers_and_loads() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tb;
+    logic [0:3] /*marker:q*/q;
+    bit flag;
+    logic [7:0] /*marker:d*/d;
+    initial {q[0:1], {flag, q[2:3]}} <= d;
+endmodule
+"#,
+            "/concatenated.sv",
+        );
+        let snapshot = host.make_analysis();
+        let query =
+            |name| snapshot.file_signal_relations(position(file, &markers, name)).unwrap().unwrap();
+        let drivers = query("q").drivers;
+        assert_eq!(drivers.len(), 2);
+        for (write, range, high, low) in [(&drivers[0], [0, 1], 4, 3), (&drivers[1], [2, 3], 1, 0)]
+        {
+            assert_eq!(write.targets.len(), 1);
+            assert_eq!(write.target_range, Some(range));
+            let Some(AssignmentValue::Slice(value, left, right)) = &write.value else { panic!() };
+            assert_eq!((*left, *right), (high, low));
+            assert!(matches!(**value, AssignmentValue::Cast(Some(5), false, false, _)));
+        }
+        let loads = query("d").loads;
+        assert_eq!(loads.len(), 3);
+        let Some(AssignmentValue::Cast(Some(1), false, true, flag)) = &loads[1].value else {
+            panic!("bit destination must convert only its own slice");
+        };
+        assert!(matches!(**flag, AssignmentValue::Slice(_, 2, 2)));
+    }
+
+    #[test]
+    fn keeps_ambiguous_concatenation_writes_conservative() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tb;
+    logic [3:0] /*marker:q*/q;
+    logic [3:0] d;
+    int i;
+    initial begin
+        {q[2:1], q[1:0]} <= d;
+        {q[3:1], q[i]} = d;
+    end
+endmodule
+"#,
+            "/ambiguous.sv",
+        );
+        let result = host
+            .make_analysis()
+            .file_signal_relations(position(file, &markers, "q"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.drivers.len(), 2);
+        assert!(result.drivers.iter().all(|d| d.target_range.is_none() && d.value.is_none()));
+    }
+
+    #[test]
+    fn preserves_continuous_concatenation_timing_boundaries() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tb;
+    logic [3:0] d;
+    wire [1:0] /*marker:q*/q, r, /*marker:t*/t, u;
+    assign {q, r} = d;
+    assign #2 {t, u} = d;
+endmodule
+"#,
+            "/continuous.sv",
+        );
+        let snapshot = host.make_analysis();
+        let drivers = |name| {
+            snapshot.file_signal_relations(position(file, &markers, name)).unwrap().unwrap().drivers
+        };
+        let direct = drivers("q");
+        assert_eq!(direct.len(), 1);
+        assert!(direct[0].delay_free_continuous);
+        assert!(matches!(direct[0].value, Some(AssignmentValue::Slice(_, 3, 2))));
+        let delayed = drivers("t");
+        assert_eq!(delayed.len(), 1);
+        assert!(!delayed[0].delay_free_continuous);
+        assert_eq!(delayed[0].targets.len(), 2);
+        assert!(delayed[0].value.is_none());
+    }
 
     #[test]
     fn traces_literal_packed_bounds_without_inventing_instance_widths() {
@@ -4511,6 +5630,59 @@ endmodule
     }
 
     #[test]
+    fn traces_enum_ranges_using_typed_package_widths_and_clog2() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package formats;
+    localparam int unsigned COUNT = 5;
+    localparam int unsigned BITS = $clog2(COUNT);
+    localparam int unsigned OP_BITS = 4;
+    typedef enum logic [BITS-1:0] { FIRST = 'd0, LAST = 'd4 } format_t;
+    typedef enum logic [0:OP_BITS-1] { MUL = 4'd9, ADD } op_t;
+    typedef enum logic signed [$clog2(8)-1:0] { NEG = -1 } signed_t;
+    typedef enum logic [$clog2(0):0] { ZERO } zero_t;
+    typedef enum logic [$clog2(1):0] { ONE } one_t;
+    typedef enum logic [$clog2(-1)-1:0] { NEG_COUNT = 3 } neg_count_t;
+    typedef enum logic [$clog2(64'd4294967297)-1:0] { LARGE_COUNT = 4 } large_count_t;
+    typedef enum logic [$clog2(5'b1x000):0] { UNKNOWN } unknown_t;
+    typedef enum logic [3:0] { BAD = 32'd2, TOO_HIGH = 'd17, EXACT = (3) } narrow_t;
+endpackage
+module dut #(parameter int COUNT = 65)(input wire [6:0] a, output wire /*marker:q*/q);
+    import formats::*;
+    typedef enum logic [$clog2(COUNT)-1:0] { INSTANCE } instance_t;
+    assign q = a == FIRST || a == LAST || a == MUL || a == ADD || a == NEG ||
+        a == ZERO || a == ONE || a == UNKNOWN || a == INSTANCE ||
+        a == BAD || a == TOO_HIGH || a == EXACT || a == NEG_COUNT || a == LARGE_COUNT;
+endmodule
+"#,
+            "/enum_width.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "q"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+        ).unwrap().unwrap();
+        let value = |name| {
+            trace.signals.iter().find(|signal| signal.name == name).unwrap().enum_value.as_ref()
+                .map(|value| (value.bits.as_str(), value.signed))
+        };
+        assert_eq!(value("FIRST"), Some(("000", false)));
+        assert_eq!(value("LAST"), Some(("100", false)));
+        assert_eq!(value("MUL"), Some(("1001", false)));
+        assert_eq!(value("ADD"), Some(("1010", false)));
+        assert_eq!(value("NEG"), Some(("111", true)));
+        assert_eq!(value("ZERO"), Some(("0", false)));
+        assert_eq!(value("ONE"), Some(("0", false)));
+        assert_eq!(value("UNKNOWN"), None);
+        assert_eq!(value("INSTANCE"), None);
+        assert_eq!(value("BAD"), None);
+        assert_eq!(value("TOO_HIGH"), None);
+        assert_eq!(value("EXACT"), Some(("0011", false)));
+        assert_eq!(value("NEG_COUNT"), Some(("00000000000000000000000000000011", false)));
+        assert_eq!(value("LARGE_COUNT"), Some(("000000000000000000000000000000100", false)));
+    }
+
+    #[test]
     fn traces_enum_initializers_with_resolved_package_constants() {
         let (host, file, _, markers) = setup_marked_with_path(
             r#"
@@ -4790,6 +5962,10 @@ module top(input logic a,
     output tri /*marker:output_delayed*/delayed_port,
     output uwire /*marker:output_strength*/strength_port,
     output logic /*marker:output_variable*/variable_out,
+    output var logic [1:0] /*marker:output_vector*/vector_out,
+    output logic /*marker:output_variable_delayed*/variable_delayed,
+    output bit /*marker:output_bit*/bit_out,
+    output logic /*marker:output_procedural*/procedural_out,
     output wand /*marker:output_wired_and*/wired_and,
     inout tri /*marker:inout_net*/inout_net,
     inout tri /*marker:inout_delayed*/inout_delayed,
@@ -4811,6 +5987,10 @@ module top(input logic a,
     assign #2 delayed_port = a;
     assign (strong0, weak1) strength_port = a;
     assign variable_out = a;
+    assign vector_out = {a, ~a};
+    assign #2 variable_delayed = a;
+    assign bit_out = a;
+    always_comb procedural_out = a;
     assign wired_and = a;
     assign inout_net = a ? 1'b1 : 1'bz;
     assign #2 inout_delayed = a ? 1'b1 : 1'bz;
@@ -4825,7 +6005,9 @@ endmodule
             ("initializer", true), ("direct", true), ("delayed", false), ("netdelay", false),
             ("local_variable", true), ("delayed_variable", false),
             ("output_net", true), ("output_delayed", false), ("output_strength", false),
-            ("output_variable", false), ("output_wired_and", false),
+            ("output_variable", true), ("output_vector", true),
+            ("output_variable_delayed", false), ("output_bit", false),
+            ("output_procedural", false), ("output_wired_and", false),
             ("inout_net", true), ("inout_delayed", false),
             ("inout_strength", false), ("inout_wired_and", false),
         ] {
@@ -4839,12 +6021,664 @@ endmodule
                 .unwrap();
             assert_eq!(trace.assignments.len(), 1, "{marker}");
             assert_eq!(trace.assignments[0].delay_free_continuous, expected, "{marker}");
+            if matches!(marker, "output_variable" | "output_vector") {
+                let signal = trace.signals.iter().find(|signal| signal.def == trace.root).unwrap();
+                assert!(!signal.plain_resolved_net, "{marker}");
+            }
             let strength = (marker == "inout_strength").then_some([3, 1]);
             assert_eq!(trace.assignments[0].continuous_drive_strength, strength, "{marker}");
             if marker.starts_with("inout_") {
                 let signal = trace.signals.iter().find(|signal| signal.def == trace.root).unwrap();
                 assert_eq!(signal.plain_resolved_net, marker != "inout_wired_and", "{marker}");
             }
+        }
+    }
+
+    #[test]
+    fn keeps_the_instance_parameter_in_a_clog2_replication_count() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module top #(parameter int WIDTH = 5)(input wire d, output wire [7:0] /*marker:q*/q);
+    assign q = {($clog2(WIDTH)){d, 1'b0}};
+endmodule
+"#,
+            "/repeat.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "q"), TraceDirection::Drivers,
+            TraceBudget { max_depth: 4, max_signals: 16, max_assignments: 16 },
+        ).unwrap().unwrap();
+        let named = |name| trace.signals.iter().find(|s| s.name == name).unwrap().def;
+        let assignment = &trace.assignments[0];
+        assert!(!assignment.has_unresolved_operands);
+        assert!(assignment.inputs.iter().any(|input| input.signal == named("WIDTH")));
+        assert!(assignment.inputs.iter().any(|input| input.signal == named("d")));
+        let Some(AssignmentValue::BoundRepeat(count, part)) = &assignment.value else { panic!() };
+        assert_eq!(**count, AssignmentValue::Unary(
+            ValueUnary::Clog2, Box::new(AssignmentValue::Signal(named("WIDTH"))),
+        ));
+        assert!(matches!(&**part, AssignmentValue::Concat(parts) if parts.len() == 2));
+    }
+
+    #[test]
+    fn packed_fields_select_their_own_receiver_in_expressions_and_writes() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package shape;
+    localparam int unsigned WIDTH = $clog2(5);
+    typedef enum logic [WIDTH-1:0] { IDLE = 'd0, RUN = 'd4 } mode_t;
+    typedef struct packed {
+        logic enable;
+        mode_t mode;
+        logic signed [1:0] count;
+    } state_t;
+endpackage
+module top(input wire en, output wire /*marker:q*/q);
+    import shape::*;
+    state_t left, right;
+    always_comb begin
+        left.enable = en;
+        left.mode = RUN;
+        right.count = -1;
+    end
+    assign q = left.enable && (left.mode == RUN) && right.count < 0;
+endmodule
+"#,
+            "/packed_fields.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "q"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+        ).unwrap().unwrap();
+        let named = |name| trace.signals.iter().find(|s| s.name == name).unwrap().def;
+        let driver = trace.assignments.iter().find(|a| a.targets == [trace.root]).unwrap();
+        assert!(driver.value.is_some());
+        assert!(trace.signals.iter().all(|s| !matches!(s.name.as_str(), "enable" | "mode" | "count")));
+        for signal in trace.signals.iter().filter(|s| matches!(s.name.as_str(), "left" | "right")) {
+            assert_eq!(signal.packed_range, Some([5, 0]));
+            assert_eq!(signal.signed, Some(false));
+        }
+        for (name, field, range) in [
+            ("left", "enable", [5, 5]),
+            ("left", "mode", [4, 2]),
+            ("right", "count", [1, 0]),
+        ] {
+            let receiver = named(name);
+            let write = trace.assignments.iter().find(|a| {
+                a.target_field.as_ref().is_some_and(|(def, member)| *def == receiver && member == field)
+            }).unwrap();
+            assert_eq!(write.targets, [receiver]);
+            assert_eq!(write.target_range, Some(range), "{name}.{field}");
+        }
+    }
+
+    #[test]
+    fn packed_struct_offsets_include_nested_fields_and_named_array_bounds() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package layout;
+    localparam int LAST = 2;
+    typedef struct packed { logic [2:0] payload; logic valid; } lane_t;
+    typedef struct packed { lane_t [1:LAST] lanes; logic failed; } packet_t;
+    typedef struct packed { logic flag; packet_t packet; lane_t tail; } frame_t;
+endpackage
+module top(input logic [8:0] bits);
+    localparam int LAST = 5;
+    layout::frame_t /*marker:frame*/frame;
+    always_comb frame.packet = bits;
+endmodule
+"#,
+            "/nested_layout.sv",
+        );
+        let trace = host
+            .make_analysis()
+            .trace_file_assignments(
+                position(file, &markers, "frame"),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+            )
+            .unwrap()
+            .unwrap();
+        let frame = trace.signals.iter().find(|s| s.def == trace.root).unwrap();
+        assert_eq!(frame.packed_range, Some([13, 0]));
+        let write = trace.assignments.iter().find(|a| a.targets == [trace.root]).unwrap();
+        assert_eq!(write.target_range, Some([12, 4]));
+    }
+
+    #[test]
+    fn packed_queries_use_elaborated_bounds_without_reading_the_argument_value() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module query #(parameter int W = 8)(
+    input logic [W-1:0] /*marker:d*/d, input logic [2:5] a,
+    input logic [1:0] words [4],
+    output wire /*marker:q*/q, output wire [31:0] /*marker:size*/width,
+    output wire [31:0] /*marker:bounds*/bounds, output wire [31:0] /*marker:unknown*/unknown);
+    assign q = d[$high(d)];
+    assign width = $bits(d);
+    assign bounds = $low(a) + $high(a) + $left(a) + $right(a) + $size(a) + $clog2(5);
+    assign unknown = $high(words);
+endmodule
+"#,
+            "/packed_queries.sv",
+        );
+        let trace = |marker, direction| host.make_analysis().trace_file_assignments(
+            position(file, &markers, marker),
+            direction,
+            TraceBudget { max_depth: 2, max_signals: 16, max_assignments: 16 },
+        ).unwrap().unwrap();
+        let q = trace("q", TraceDirection::Drivers);
+        let driver = &q.assignments[0];
+        assert!(!driver.has_unresolved_operands);
+        assert!(matches!(driver.value, Some(AssignmentValue::BitSelect(..))));
+        assert_eq!(driver.inputs.len(), 2);
+        assert!(q.signals.iter().any(|s| s.name == "W"));
+        let width = trace("size", TraceDirection::Drivers);
+        assert!(!width.signals.iter().any(|s| s.name == "d"));
+        assert!(width.signals.iter().any(|s| s.name == "W"));
+        assert_eq!(trace("d", TraceDirection::Loads).assignments.len(), 1);
+        let bounds = trace("bounds", TraceDirection::Drivers);
+        assert!(bounds.assignments[0].value.is_some());
+        assert!(bounds.assignments[0].inputs.is_empty());
+        assert!(!bounds.assignments[0].has_unresolved_operands);
+        let unknown = trace("unknown", TraceDirection::Drivers);
+        assert!(unknown.assignments[0].has_unresolved_operands);
+        assert!(unknown.assignments[0].value.is_none());
+    }
+
+    #[test]
+    fn preserves_generate_parameter_sources_without_adding_data_inputs() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tree #(parameter int unsigned NumIn = 4)(input wire d, output wire [2:0] /*marker:out*/q);
+    for (genvar i = 0; i < 3; i++) begin : lanes
+        if (unsigned'(i) * 2 == NumIn - 1) begin : last
+            assign q[i] = d;
+        end
+        if (d) begin : invalid
+            assign q[i] = 1'b0;
+        end
+    end
+endmodule
+"#,
+            "/gen_parameter.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "out"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+        ).unwrap().unwrap();
+        assert!(!trace.signals.iter().any(|signal| signal.name == "NumIn"));
+        assert_eq!(trace.assignments.len(), 2);
+        for assignment in trace.assignments {
+            let branch = &assignment.generate_branches[1];
+            let valid = branch.selected.as_ref().unwrap().name == "last";
+            assert_eq!(branch.lone_if_condition.is_some(), valid);
+            assert_eq!(branch.condition_parameters.len(), usize::from(valid));
+            if valid {
+                assert_eq!(branch.condition_parameters[0].name, "NumIn");
+                assert_eq!(branch.condition_parameters[0].declaration.file_id, file);
+            }
+        }
+    }
+
+    #[test]
+    fn traces_total_package_enum_lookups_and_keeps_effectful_calls_unresolved() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package operations;
+    typedef enum logic [1:0] {ADD, SUB, SHIFT, MOVE} op_t;
+    typedef enum logic [1:0] {ALU, BARREL, OTHER} unit_t;
+    function automatic unit_t unit_for(op_t op);
+        unique case (op)
+            ADD, SUB: return ALU;
+            SHIFT: return BARREL;
+            default: return OTHER;
+        endcase
+    endfunction
+    function automatic unit_t invalid(op_t op);
+        case (op)
+            ADD: return ALU;
+            default: begin $display("other"); return OTHER; end
+        endcase
+    endfunction
+endpackage
+module top(input operations::op_t op_i, input wire [2:0] ready,
+           output wire /*marker:result*/q, output wire /*marker:unsafe*/r);
+    assign q = ready[operations::unit_for(op_i)];
+    assign r = ready[operations::invalid(op_i)];
+endmodule
+"#,
+            "/operations.sv",
+        );
+        let analysis = host.make_analysis();
+        let trace = |marker| analysis.trace_file_assignments(
+            position(file, &markers, marker), TraceDirection::Drivers,
+            TraceBudget { max_depth: 5, max_signals: 32, max_assignments: 32 },
+        ).unwrap().unwrap();
+        let valid = trace("result");
+        let assignment = &valid.assignments[0];
+        assert!(!assignment.has_unresolved_operands, "{assignment:?}");
+        assert_eq!(assignment.inputs.len(), 2);
+        assert!(matches!(&assignment.value, Some(AssignmentValue::BitSelect(_, index))
+            if matches!(index.as_ref(), AssignmentValue::Conditional(condition, _, _)
+                if matches!(condition.as_ref(), AssignmentValue::CaseMatch(_, labels, [0, 2], CaseMatchKind::Equal)
+                    if labels.len() == 2))));
+        let invalid = trace("unsafe");
+        assert!(invalid.frontier.iter().any(|stop| matches!(stop.reason, TraceLimit::SubroutineEffects(_))));
+    }
+
+    #[test]
+    fn proves_the_unknown_only_default_before_lowering_an_enum_width_case() {
+        for (labels, check, expected) in [
+            ("C, D", "if (!$isunknown(op)) $fatal(1);", true),
+            ("C", "if (!$isunknown(op)) $fatal(1);", false),
+            ("C, C", "if (!$isunknown(op)) $fatal(1);", false),
+            ("C, D", "if (!$isunknown(A)) $fatal(1);", false),
+            ("C, D", "if ($isunknown(op)) $fatal(1);", false),
+            ("C, D", "if (!$isunknown(op)) $fatal(1); else $display(op);", false),
+            ("C, D", "$fatal(1);", false),
+        ] {
+            let source = format!(r#"
+package formats;
+    localparam int unsigned WIDTH = $clog2(4);
+    typedef enum logic [WIDTH-1:0] {{A, B, C, D}} fmt_t;
+    function automatic int unsigned bits(fmt_t op);
+        unique case (op)
+            A: return 8;
+            B: return 16;
+            {labels}: return 32;
+            default: begin
+                {check}
+                return A;
+            end
+        endcase
+    endfunction
+endpackage
+module top(input formats::fmt_t fmt, output wire [31:0] /*marker:q*/q);
+    assign q = formats::bits(fmt);
+endmodule
+"#);
+            let (host, file, _, markers) = setup_marked_with_path(&source, "/width.sv");
+            let trace = host.make_analysis().trace_file_assignments(
+                position(file, &markers, "q"), TraceDirection::Drivers,
+                TraceBudget { max_depth: 4, max_signals: 8, max_assignments: 8 },
+            ).unwrap().unwrap();
+            let assignment = &trace.assignments[0];
+            let resolved = matches!(&assignment.value, Some(AssignmentValue::Conditional(..)));
+            assert_eq!(resolved, expected, "{labels}: {check} {assignment:?}");
+            let effect = trace.frontier.iter().any(|s| matches!(s.reason, TraceLimit::SubroutineEffects(_)));
+            assert_eq!(effect, !expected, "{labels}: {check}");
+        }
+    }
+
+    #[test]
+    fn generate_tests_preserve_package_shapes_and_fold_enum_members() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package lane_types;
+    localparam int N = 4;
+    typedef logic [0:N-1] mask_t;
+    typedef enum logic [1:0] {OFF, PASS, INVERT} mode_t;
+    typedef mode_t [0:N-1] modes_t;
+endpackage
+module tree #(parameter lane_types::mask_t Mask = '0,
+              parameter lane_types::modes_t Modes = '0, parameter int N = 9)
+             (input wire d, output wire [3:0] /*marker:out*/q);
+    for (genvar i = 0; i < lane_types::N; i++) begin : lanes
+        if (Mask[i] && (Modes[i] == lane_types::INVERT)) begin : enabled
+            assign q[i] = ~d;
+        end
+    end
+endmodule
+"#,
+            "/lane_types.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "out"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+        ).unwrap().unwrap();
+        let [outer, inner] = trace.assignments[0].generate_branches.as_slice() else {
+            panic!("expected an indexed scope and a conditional branch");
+        };
+        assert!(outer.loop_test.is_some());
+        assert!(outer.condition_parameters.is_empty());
+        let parameters = &inner.condition_parameters;
+        assert_eq!(parameters.len(), 2, "{inner:?}");
+        assert_eq!(parameters[0].packed_dimensions, Some(vec![[0, 3]]));
+        assert_eq!(parameters[1].packed_dimensions, Some(vec![[0, 3], [1, 0]]));
+        assert!(matches!(&inner.lone_if_condition, Some(AssignmentValue::Binary(_, _, compare))
+            if matches!(compare.as_ref(), AssignmentValue::Binary(_, select, value)
+                if matches!(select.as_ref(), AssignmentValue::PackedIndexedSelect(1, _))
+                && matches!(value.as_ref(), AssignmentValue::Literal(bits, false) if bits == "10"))));
+    }
+
+    #[test]
+    fn reads_constant_struct_tables_only_through_a_checked_enum_index() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package formats;
+    typedef enum logic [1:0] { S, M, L } format_t;
+    typedef struct packed { int unsigned e; int unsigned m; } row_t;
+    localparam int N = 3;
+    localparam row_t [N-1:0] ENCODINGS = '{'{11, 52}, '{8, 23}, '{5, 10}};
+    row_t [N-1:0] writable;
+    function automatic int unsigned bits(format_t fmt);
+        return ENCODINGS[fmt].e + ENCODINGS[fmt].m + 1;
+    endfunction
+    function automatic int unsigned bias(format_t fmt);
+        return unsigned'(2**(ENCODINGS[fmt].e-1)-1);
+    endfunction
+    function automatic int unsigned unknown(format_t fmt);
+        return writable[fmt].e;
+    endfunction
+endpackage
+module top(input formats::format_t mode, output wire [31:0] /*marker:out*/width,
+           output wire [31:0] /*marker:offset*/offset, output wire [31:0] /*marker:mutable*/unsafe_q);
+    assign width = formats::bits(mode);
+    assign offset = formats::bias(mode);
+    assign unsafe_q = formats::unknown(mode);
+endmodule
+"#,
+            "/formats.sv",
+        );
+        let analysis = host.make_analysis();
+        let trace = |marker| analysis.trace_file_assignments(
+            position(file, &markers, marker), TraceDirection::Drivers,
+            TraceBudget { max_depth: 4, max_signals: 16, max_assignments: 16 },
+        ).unwrap().unwrap();
+        let result = trace("out");
+        let assignment = &result.assignments[0];
+        assert!(!assignment.has_unresolved_operands, "{assignment:?}");
+        assert_eq!(assignment.inputs.len(), 1);
+        let selector = assignment.inputs[0].signal;
+        use AssignmentValue as Value;
+        let Some(Value::Cast(Some(32), false, true, value)) = &assignment.value else { panic!() };
+        let Value::Binary(ValueBinary::Add, sum, _) = value.as_ref() else { panic!() };
+        let Value::Binary(ValueBinary::Add, e, m) = sum.as_ref() else { panic!() };
+        assert_eq!(e.as_ref(), &Value::UnsignedLookup(selector, 0, vec![5, 8, 11]));
+        assert_eq!(m.as_ref(), &Value::UnsignedLookup(selector, 0, vec![10, 23, 52]));
+        assert!(trace("offset").assignments[0].value.is_some());
+        assert!(trace("mutable").frontier.iter()
+            .any(|stop| matches!(stop.reason, TraceLimit::SubroutineEffects(_))));
+    }
+
+    #[test]
+    fn generate_reductions_use_matching_parameter_types_and_keep_unproven_branches() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package lane_config;
+    localparam int unsigned N = 4;
+    typedef logic [0:N-1] mask_t;
+    typedef logic [N-1:0] reversed_t;
+    typedef enum logic [1:0] {OFF, PASS, INVERT} mode_t;
+    typedef mode_t [0:N-1] modes_t;
+    function automatic logic enabled(modes_t modes, mask_t mask);
+        for (int unsigned i = 0; i < N; i++)
+            if (mask[i] && modes[i] == INVERT) return 1'b1;
+        return 1'b0;
+    endfunction
+    function automatic logic unchecked(modes_t modes, mask_t mask);
+        for (int i = 0; i < N; i++)
+            if (mask[i] && modes[i] == PASS) return 1'b1;
+        $display("unexpected");
+        return 1'b0;
+    endfunction
+endpackage
+module top #(parameter lane_config::mask_t Mask = '0,
+             parameter lane_config::reversed_t Desc = '0,
+             parameter lane_config::modes_t Modes = '0)
+            (input wire d, output wire /*marker:out*/q,
+             output wire /*marker:wrong*/r, output wire /*marker:effect*/s);
+    if (lane_config::enabled(Modes, Mask)) begin : active assign q = d; end
+    if (lane_config::enabled(Modes, Desc)) begin : wrong assign r = d; end
+    if (lane_config::unchecked(Modes, Mask)) begin : effect assign s = d; end
+endmodule
+"#,
+            "/config.sv",
+        );
+        let analysis = host.make_analysis();
+        let branch = |marker| analysis.trace_file_assignments(
+            position(file, &markers, marker), TraceDirection::Drivers,
+            TraceBudget { max_depth: 4, max_signals: 16, max_assignments: 16 },
+        ).unwrap().unwrap().assignments[0].generate_branches[0].clone();
+        let valid = branch("out");
+        assert_eq!(valid.condition_parameters.len(), 2, "{valid:?}");
+        assert_eq!(valid.condition_parameters[0].name, "Mask");
+        assert_eq!(valid.condition_parameters[1].packed_dimensions, Some(vec![[0, 3], [1, 0]]));
+        assert!(matches!(valid.lone_if_condition, Some(AssignmentValue::Binary(ValueBinary::Or, _, last))
+            if matches!(last.as_ref(), AssignmentValue::Binary(ValueBinary::And, mask, compare)
+                if matches!(mask.as_ref(), AssignmentValue::Select(0, 3, 3))
+                && matches!(compare.as_ref(), AssignmentValue::Binary(ValueBinary::Equal, mode, _)
+                    if matches!(mode.as_ref(), AssignmentValue::PackedCoordinateSelect(1, lane) if lane == &[3])))));
+        for marker in ["wrong", "effect"] {
+            assert!(branch(marker).lone_if_condition.is_none());
+        }
+    }
+
+    #[test]
+    fn traces_non_ansi_port_redeclarations_as_one_signal() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module dut(d, q);
+    input d;
+    output /*marker:out*/q;
+    wire /*marker:net*/d;
+    reg /*marker:storage*/q;
+    always @* q = d;
+endmodule
+module unrelated;
+    wire q;
+endmodule
+"#,
+            "/ports.v",
+        );
+        let analysis = host.make_analysis();
+        let trace = |marker, direction| analysis.trace_file_assignments(
+            position(file, &markers, marker),
+            direction,
+            TraceBudget { max_depth: 4, max_signals: 8, max_assignments: 8 },
+        ).unwrap().unwrap();
+        let driver = trace("out", TraceDirection::Drivers);
+        let via_storage = trace("storage", TraceDirection::Drivers);
+        let load = trace("net", TraceDirection::Loads);
+        assert_eq!(driver.signals, via_storage.signals);
+        assert_eq!(driver.assignments.len(), 1);
+        assert_eq!(load.assignments.len(), 1);
+        for (name, marker) in [("d", "net"), ("q", "storage")] {
+            let signal = driver.signals.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(signal.port_redeclarations.len(), 1);
+            let other = signal.port_redeclarations[0];
+            assert_eq!(other.range.start(), position(file, &markers, marker).offset);
+            assert_ne!(signal.declaration.unwrap(), other);
+            assert!(load.signals.contains(signal));
+        }
+    }
+
+    #[test]
+    fn leaves_type_parameter_array_shapes_to_the_selected_instance() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module pipe #(parameter type T = logic, parameter int Stages = 0)
+    (input T data, output T /*marker:out*/q, output logic /*marker:bit*/b);
+    T [0:Stages] stages;
+    T [0:Stages] memory [2];
+    assign stages[0] = data;
+    assign q = stages[Stages];
+    assign b = stages[0][3] ^ memory[1][0][0];
+endmodule
+"#,
+            "/type_parameter_array.sv",
+        );
+        for marker in ["out", "bit"] {
+            let trace = host.make_analysis().trace_file_assignments(
+                position(file, &markers, marker),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+            ).unwrap().unwrap();
+            let signal = |name| trace.signals.iter().find(|s| s.name == name).unwrap();
+            let stages = signal("stages");
+            assert!(stages.named_packed_array);
+            assert!(stages.packed_dimensions.is_none() && stages.packed_dimension_count.is_none());
+            assert!(trace.assignments.iter().any(|assignment|
+                assignment.target_coordinates.as_deref() == Some([0].as_slice())));
+            if marker == "out" {
+                assert!(trace.assignments.iter().any(|assignment| matches!(
+                    &assignment.value,
+                    Some(AssignmentValue::PackedIndexedSelect(def, _)) if *def == stages.def
+                )));
+            } else {
+                assert!(!signal("memory").named_packed_array);
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_all_axes_of_named_packed_arrays_until_elaboration() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package samples;
+    typedef struct packed { logic sign; logic [0:2] magnitude; } sample_t;
+endpackage
+module select_sample(input logic [1:0] row, input logic [2:0] col);
+    samples::sample_t [2:3][5:4] lanes;
+    samples::sample_t /*marker:fixed*/picked, /*marker:dynamic*/selected;
+    assign picked = lanes[2][4];
+    assign selected = lanes[row][col];
+endmodule
+"#,
+            "/sample_matrix.sv",
+        );
+        for marker in ["fixed", "dynamic"] {
+            let trace = host.make_analysis().trace_file_assignments(
+                position(file, &markers, marker),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+            ).unwrap().unwrap();
+            let lanes = trace.signals.iter().find(|s| s.name == "lanes").unwrap();
+            assert!(lanes.named_packed_array);
+            let value = trace.assignments[0].value.as_ref().unwrap();
+            if marker == "fixed" {
+                assert!(matches!(value, AssignmentValue::PackedCoordinateSelect(def, point)
+                    if *def == lanes.def && point == &[2, 4]));
+            } else {
+                assert!(matches!(value, AssignmentValue::PackedIndexedSelect(def, selectors)
+                    if *def == lanes.def && selectors.len() == 2));
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_enum_element_bounds_for_instance_sized_packed_arrays() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+package control;
+    localparam int unsigned WIDTH = 4;
+    typedef enum logic [WIDTH-1:0] { A, B } command_t;
+endpackage
+module pipe #(parameter int Stages = 0)(output wire [3:0] /*marker:out*/op);
+    control::command_t [0:Stages] ops;
+    control::command_t [2:0] other;
+    assign ops[0] = other[1];
+    assign op = ops[Stages];
+endmodule
+"#,
+            "/enum_array.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "out"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+        ).unwrap().unwrap();
+        let signal = |name| trace.signals.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(signal("ops").packed_dimension_count, Some(2));
+        assert_eq!(signal("ops").packed_element_range, Some([3, 0]));
+        assert_eq!(signal("other").packed_dimensions.as_deref(), Some([[2, 0], [3, 0]].as_slice()));
+        assert!(trace.assignments.iter().any(|assignment| matches!(
+            &assignment.value,
+            Some(AssignmentValue::PackedIndexedSelect(def, _)) if *def == signal("ops").def
+        )));
+        assert!(trace.assignments.iter().any(|assignment|
+            assignment.target_coordinates.as_deref() == Some([0].as_slice())));
+    }
+
+    #[test]
+    fn retains_power_of_two_offsets_in_generated_tree_selectors() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tree(input logic [7:0][3:0] words, output logic [7:0][3:0] /*marker:out*/nodes);
+    for (genvar level = 0; level < 2; level++) begin : levels
+        for (genvar lane = 0; lane < 2**level; lane++) begin : lanes
+            assign nodes[2**level-1+lane] = words[2**(level+1)-1+lane*2];
+        end
+    end
+endmodule
+"#,
+            "/generated_tree.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "out"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+        ).unwrap().unwrap();
+        let [write] = trace.assignments.as_slice() else { panic!("expected a generated write") };
+        let exponent = |expression: &AssignmentValue<DefId>| {
+            use AssignmentValue as Value;
+            let Value::PackedIndexedSelect(_, coordinates) = expression else { panic!("{expression:?}") };
+            let Value::Binary(ValueBinary::Add, offset, _) = &coordinates[0] else { panic!() };
+            let Value::Binary(ValueBinary::Subtract, power, _) = offset.as_ref() else { panic!() };
+            let Value::Binary(ValueBinary::ShiftLeft, one, exponent) = power.as_ref() else { panic!() };
+            assert_eq!(one.as_ref(), &Value::Literal(format!("{:032b}", 1), true));
+            exponent.as_ref().clone()
+        };
+        let level = AssignmentValue::GenerateIndex("level".to_owned());
+        assert_eq!(exponent(write.target_index.as_ref().unwrap()), level);
+        assert!(matches!(exponent(write.value.as_ref().unwrap()),
+            AssignmentValue::Binary(ValueBinary::Add, lhs, _) if *lhs == level));
+    }
+
+    #[test]
+    fn generate_loop_entry_and_direct_else_if_use_the_enclosing_scope() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module tree #(parameter int Count = 1)(input wire d, output wire [3:0] /*marker:out*/q);
+    for (genvar i = 1; i < Count; i++) begin : lanes
+        if (i == 1) begin : first
+            assign q[i] = d;
+        end else if (i + 1 == Count) begin : last
+            assign q[i] = ~d;
+        end else begin : middle
+            assign q[i] = 1'b0;
+        end
+    end
+endmodule
+"#,
+            "/loop_entry.sv",
+        );
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "out"),
+            TraceDirection::Drivers,
+            TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+        ).unwrap().unwrap();
+        assert_eq!(trace.assignments.len(), 3);
+        for assignment in &trace.assignments {
+            let [outer, inner] = assignment.generate_branches.as_slice() else {
+                panic!("expected a loop and one generate selection");
+            };
+            let test = outer.loop_test.as_ref().unwrap();
+            assert_eq!(test.initial, 1);
+            assert_eq!(outer.condition_parameters[0].name, "Count");
+            assert!(matches!(&test.condition, AssignmentValue::Binary(_, index, bound)
+                if matches!(index.as_ref(), AssignmentValue::GenerateIndex(name) if name == "i")
+                && matches!(bound.as_ref(), AssignmentValue::Signal(0))));
+            let selected = inner.selected.as_ref().unwrap().name.as_str();
+            assert_eq!(inner.selected_if_condition.is_some(), selected != "middle");
+            let mut labels = vec![selected];
+            labels.extend(inner.alternatives.iter().map(|label| label.name.as_str()));
+            labels.sort_unstable();
+            assert_eq!(labels, ["first", "last", "middle"]);
         }
     }
 
@@ -4896,10 +6730,17 @@ endmodule
     fn identifies_unnamed_generate_ranges_and_shared_source_lines() {
         let (host, file, _, markers) = setup_marked_with_path(
             r#"
-module m #(parameter P = 1)(input wire a, b, output wire /*marker:target*/q, /*marker:shared*/r);
+module m #(parameter P = 1)(input wire a, b, output wire /*marker:target*/q, /*marker:shared*/r, /*marker:chain*/s);
     if (P) assign q = a;
     else assign q = b;
     if (P) assign r = a; else assign r = b;
+    if (P == 1) begin
+        assign s = a;
+    end else if (P == 2) begin
+        assign s = b;
+    end else if (P == 3) begin
+        assign s = ~b;
+    end
 endmodule
 "#,
             "/trace.sv",
@@ -4933,6 +6774,19 @@ endmodule
         for branch in trace.assignments.iter().flat_map(|assignment| &assignment.generate_branches) {
             assert!(!branch.selected.as_ref().unwrap().unique_line);
             assert!(!branch.alternatives[0].unique_line);
+        }
+        let trace = host.make_analysis().trace_file_assignments(
+            position(file, &markers, "chain"), TraceDirection::Drivers,
+            TraceBudget { max_depth: 4, max_signals: 16, max_assignments: 16 },
+        ).unwrap().unwrap();
+        assert_eq!(trace.assignments.len(), 3);
+        for assignment in trace.assignments {
+            let [branch] = assignment.generate_branches.as_slice() else {
+                panic!("direct else-if should not introduce another scope");
+            };
+            assert!(branch.selected.as_ref().unwrap().unique_line);
+            assert_eq!(branch.alternatives.len(), 2);
+            assert!(branch.alternatives.iter().all(|site| site.unique_line));
         }
     }
 
@@ -5018,10 +6872,46 @@ endmodule
         let [read] = reading.assignments.as_slice() else { panic!("expected one read") };
         let [write] = writing.assignments.as_slice() else { panic!("expected one write") };
         assert_eq!(read.inputs[0].signal, writing.root);
-        assert_eq!(read.inputs[0].interface_operand.as_ref().unwrap().range, Some([1, 2]));
+        assert_eq!(read.inputs[0].interface_operand.as_ref().unwrap().selection.fixed(), Some([1, 2]));
         assert!(matches!(read.value, Some(AssignmentValue::ScopedSelect(_, _, 1, 2))));
         assert_eq!(write.target_range, Some([1, 2]));
-        assert_eq!(write.hierarchical_targets[0].interface_operand.as_ref().unwrap().range, Some([1, 2]));
+        assert_eq!(write.hierarchical_targets[0].interface_operand.as_ref().unwrap().selection.fixed(), Some([1, 2]));
+    }
+
+    #[test]
+    fn parameterized_modport_slices_require_a_range_from_the_bound_instance() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+interface channel #(parameter int BASE = 1);
+    logic [7:0] data;
+    modport tx(output .send(data[BASE +: 2]));
+    modport rx(input .receive(data[BASE+1:BASE]));
+endinterface
+module sender(input logic [1:0] a, channel.tx link);
+    assign link./*marker:write*/send = a;
+endmodule
+module receiver(channel.rx link, output wire [1:0] /*marker:q*/q);
+    assign q = link.receive;
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let snapshot = host.make_analysis();
+        let drivers = |marker| {
+            snapshot.trace_file_assignments(
+                position(file, &markers, marker),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+            ).unwrap().unwrap()
+        };
+        let reading = drivers("q");
+        let writing = drivers("write");
+        let [read] = reading.assignments.as_slice() else { panic!("expected one read") };
+        let [write] = writing.assignments.as_slice() else { panic!("expected one write") };
+        assert_eq!(read.inputs[0].signal, writing.root);
+        assert!(read.inputs[0].interface_operand.as_ref().unwrap().requires_range());
+        assert!(write.hierarchical_targets[0].interface_operand.as_ref().unwrap().requires_range());
+        assert_eq!(write.target_range, None);
     }
 
     #[test]
@@ -5409,6 +7299,56 @@ endmodule
     }
 
     #[test]
+    fn sibling_references_follow_the_enclosing_instance_and_reject_ambiguous_members() {
+        for (extra, resolves) in [
+            ("", true),
+            ("module other; different peer(); watcher watch(); endmodule", false),
+        ] {
+            let text = format!(r#"
+module leaf;
+    wire /*marker:source*/source;
+    wire middle = source;
+endmodule
+module different;
+    wire middle;
+endmodule
+module watcher;
+    wire /*marker:out*/out = peer.middle;
+endmodule
+module top;
+    leaf peer();
+    watcher watch();
+endmodule
+{extra}
+"#);
+            let (host, file, _, markers) = setup_marked_with_path(&text, "/trace.sv");
+            let snapshot = host.make_analysis();
+            let trace = |marker, direction| {
+                snapshot.trace_file_assignments(
+                    position(file, &markers, marker), direction,
+                    TraceBudget { max_depth: 8, max_signals: 32, max_assignments: 32 },
+                ).unwrap().unwrap()
+            };
+            let drivers = trace("out", TraceDirection::Drivers);
+            let site = &drivers.assignments[0];
+            assert_eq!(site.has_unresolved_operands, !resolves);
+            if resolves {
+                let [input] = site.inputs.as_slice() else { panic!("expected the sibling read") };
+                assert_eq!(input.hierarchical_path.as_deref(), Some(&["peer".to_owned()][..]));
+                let loads = trace("source", TraceDirection::Loads);
+                let source = loads.signals.iter().find(|signal| signal.name == "source").unwrap();
+                let modules = snapshot.hierarchical_reference_modules(
+                    source.def, &loads.signals, TraceDirection::Loads,
+                ).unwrap();
+                assert_eq!(modules[&input.signal].modules.len(), 1);
+                assert_eq!(modules[&input.signal].modules[0].name, "watcher");
+            } else {
+                assert!(site.inputs.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn keeps_hierarchical_read_sites_at_the_instance_boundary() {
         let (host, file, _, markers) = setup_marked_with_path(
             r#"
@@ -5550,6 +7490,138 @@ endmodule
         assert!(index.signals.iter().any(|signal| signal.name == "limit"));
         assert!(
             index.frontier.iter().any(|stop| matches!(stop.reason, TraceLimit::ProceduralLoop(_)))
+        );
+    }
+
+    #[test]
+    fn initial_schedule_rounds_each_delay_and_stops_at_an_unknown_prefix() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+`timescale 1ns/100ps
+module top(input int delay_ticks, input logic ready, data);
+    logic /*marker:q*/q;
+    initial begin
+        $fsdbDumpfile("trace.fsdb");
+        $fsdbDumpvars(0, top, "+all");
+        #(1.25) q = data;
+        #1.25 q = 0;
+        #300ps;
+        q = 1;
+        #0 q <= data;
+        #(delay_ticks) q = 0;
+        #1 q = data;
+    end
+    initial #7 q = 1;
+    initial begin wait (ready); #2 q = 0; end
+    initial begin #1 q = #2 data; #4 q = 0; end
+    initial begin if (ready) #2 q = 0; #1 q = data; end
+    always #1 q = data;
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let trace = host.make_analysis()
+            .trace_file_assignments(
+                position(file, &markers, "q"),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 1, max_signals: 32, max_assignments: 32 },
+            )
+            .unwrap()
+            .unwrap();
+        let mut writes = trace.assignments.iter().collect::<Vec<_>>();
+        writes.sort_by_key(|write| write.location.range.start());
+        assert_eq!(
+            writes.iter().map(|write| write.initial_offset_fs).collect::<Vec<_>>(),
+            [
+                Some(1_300_000), Some(2_600_000), Some(2_900_000), Some(2_900_000),
+                None, None, Some(7_000_000), None, None, None, None, None, None,
+            ]
+        );
+        assert!(writes[..4].iter().all(|write| !write.has_unresolved_operands));
+        assert!(writes[4].has_unresolved_operands && writes[5].has_unresolved_operands);
+        assert!(writes[7..].iter().all(|write| write.initial_offset_fs.is_none()));
+    }
+
+    #[test]
+    fn initial_schedule_continues_after_procedural_overrides() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+`timescale 1ns/1ns
+module top(input logic ready);
+    wire [4:2] q;
+    reg [4:2] /*marker:data*/data;
+    reg temp;
+    assign q = data;
+    initial begin
+        #3 force q[3] = 'x;
+        #1 data[3] = 0;
+        #1 release q[3];
+        #1 data = '1;
+        assign temp = data[2];
+        #1 deassign temp;
+        #1 data = '0;
+        wait (ready);
+        force q = 'x;
+        #1 data = '1;
+    end
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let trace = host.make_analysis()
+            .trace_file_assignments(
+                position(file, &markers, "data"),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 1, max_signals: 16, max_assignments: 16 },
+            )
+            .unwrap()
+            .unwrap();
+        let mut writes = trace.assignments.iter().collect::<Vec<_>>();
+        writes.sort_by_key(|write| write.location.range.start());
+        assert_eq!(
+            writes.iter().map(|write| write.initial_offset_fs).collect::<Vec<_>>(),
+            [Some(4_000_000), Some(6_000_000), Some(8_000_000), None]
+        );
+    }
+
+    #[test]
+    fn initial_schedule_distinguishes_startup_and_uses_module_time_units() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+`timescale 1ns/1ps
+module top(input logic start);
+    timeunit 10ps / 1ps;
+    logic /*marker:q*/q;
+    initial begin
+        q = 1;
+        #0 q = 0;
+        #5 q = 1;
+        #0.25 q = 0;
+        @(posedge start);
+        #5 q = 1;
+    end
+    initial begin
+        #1ns q = 0;
+        #18447s q = 1;
+        #1 q = 0;
+    end
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let trace = host.make_analysis()
+            .trace_file_assignments(
+                position(file, &markers, "q"),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 1, max_signals: 32, max_assignments: 32 },
+            )
+            .unwrap()
+            .unwrap();
+        let mut writes = trace.assignments.iter().collect::<Vec<_>>();
+        writes.sort_by_key(|write| write.location.range.start());
+        assert_eq!(
+            writes.iter().map(|write| write.initial_offset_fs).collect::<Vec<_>>(),
+            [Some(0), Some(0), Some(50_000), Some(53_000), None, Some(1_000_000), None, None]
         );
     }
 
@@ -5753,6 +7825,7 @@ module top;
     initial begin
         $registered(target, value + 1);
         $other(target, abandoned);
+        $fsdbDumpvars(0, target, abandoned);
     end
 endmodule
 "#,
@@ -5769,7 +7842,7 @@ endmodule
                 }],
             )
             .with_explicit_inputs(vec![ExplicitCompilationInputs {
-                external_system_calls: vec!["$registered".to_owned()],
+                external_system_calls: vec!["$registered".to_owned(), "$fsdbDumpvars".to_owned()],
                 ..ExplicitCompilationInputs::default()
             }]),
         ));
@@ -5794,6 +7867,189 @@ endmodule
         assert!(trace.frontier.iter().any(|stop| matches!(
             stop.reason, TraceLimit::SubroutineEffects(_)
         )));
+    }
+
+    #[test]
+    fn preserves_bitwise_accumulator_inputs_and_iteration_limits() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module top(input logic [1:0][4:0] lanes, input logic [1:0] mask);
+    logic [4:0] /*marker:status*/status;
+    always_comb begin
+        status = '0;
+        for (int i = 0; i < 2; i++) status |= lanes[i] & {5{mask[i]}};
+        status &= lanes[0];
+        status ^= lanes[1];
+        status[mask[0]] |= mask[1];
+    end
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let trace = host.make_analysis()
+            .trace_file_assignments(
+                position(file, &markers, "status"),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 1, max_signals: 32, max_assignments: 32 },
+            )
+            .unwrap()
+            .unwrap();
+        let target = trace.signals.iter().find(|s| s.name == "status").unwrap().def;
+        let [_, fold, and, xor, indexed] = trace.assignments.as_slice() else {
+            panic!("expected five writes to status")
+        };
+        for (write, expected) in [
+            (fold, ValueBinary::BitOr), (and, ValueBinary::BitAnd), (xor, ValueBinary::BitXor),
+        ] {
+            assert!(matches!(&write.value, Some(AssignmentValue::Binary(op, lhs, _))
+                if *op == expected && **lhs == AssignmentValue::Signal(target)));
+            assert!(write.inputs.iter().any(|input| input.signal == target));
+        }
+        assert!(fold.has_unresolved_operands && fold.unresolved_control_only);
+        assert_eq!(fold.inputs.iter().find_map(|input| input.loop_index),
+            Some(ProceduralLoopIndex::Fixed { start: 0, end_exclusive: 2 }));
+        assert!(indexed.value.is_none());
+    }
+
+    #[test]
+    fn reports_only_proven_loop_local_index_bounds() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module top #(parameter int WIDTH = 4)(input logic [3:0] en, input logic [31:0] data);
+    logic [31:0] /*marker:mem*/mem[0:4095];
+    logic [2:0] /*marker:out*/data_out;
+    initial begin
+        for (int i=0; i<4096; i++) mem[i] = 32'h13;
+        for (int b=0; b<4; ++b) if (en[b]) mem[0][8*b+:8] <= data[8*b+:8];
+        for (int j=1; j<3; j++) begin
+            mem[j] = 0;
+            j++;
+        end
+        for (int k=2; k<4; k+=2) mem[k] = 1;
+        for (int n=0; n<4; n++) mem[n] = $urandom();
+        for (int unsigned u=1; u<WIDTH; u++) mem[u] = 0;
+        for (int v=2; v<int'(WIDTH); v++) mem[v] = 1;
+        for (int w=0; w<data; w++) mem[w] = 2;
+        for (int unsigned s='1; s<3; s++) mem[s] = 3;
+        for (int r=0; r<4; r++) if (r==1) mem[r] = 1; else r = 2;
+        for (int a=0; a<4; a++) begin mem[a] = data; mem[a] = 0; end
+        for (int f=0; f<4; f++) if (en[f]) mem[f] = $urandom(); else mem[f] = 0;
+        for (int b=0; b<3; b++) begin
+            if (b == 2) begin data_out[b] = en[b]; end
+            else begin data_out[b] = ~en[b]; end
+        end
+    end
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let trace = host.make_analysis()
+            .trace_file_assignments(
+                position(file, &markers, "mem"),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 1, max_signals: 32, max_assignments: 32 },
+            )
+            .unwrap()
+            .unwrap();
+        let bounds: Vec<_> = trace.assignments.iter().filter_map(|assignment| {
+            assignment.inputs.iter().find_map(|input| input.loop_index)
+        }).collect();
+        let named = |name| trace.signals.iter().find(|signal| signal.name == name).unwrap();
+        assert!(named("u").procedural_loop_variable);
+        assert!(named("j").procedural_loop_variable);
+        assert!(!named("mem").procedural_loop_variable);
+        let end_parameter = named("WIDTH").def;
+        assert_eq!(bounds, [
+            ProceduralLoopIndex::Fixed { start: 0, end_exclusive: 4096 },
+            ProceduralLoopIndex::Fixed { start: 0, end_exclusive: 4 },
+            ProceduralLoopIndex::Parameter { start: 1, end_parameter },
+            ProceduralLoopIndex::Parameter { start: 2, end_parameter },
+        ]);
+        let branches = host.make_analysis()
+            .trace_file_assignments(
+                position(file, &markers, "out"),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 1, max_signals: 32, max_assignments: 32 },
+            ).unwrap().unwrap();
+        assert_eq!(branches.assignments.len(), 2);
+        assert_ne!(named("b").def, branches.signals.iter().find(|s| s.name == "b").unwrap().def);
+        for branch in branches.assignments {
+            assert_eq!(branch.inputs.iter().find_map(|input| input.loop_index),
+                Some(ProceduralLoopIndex::Fixed { start: 0, end_exclusive: 3 }));
+        }
+    }
+
+    #[test]
+    fn shares_loop_bounds_only_between_independent_indexed_outputs() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module split #(parameter int N = 5)(input logic [N-1:0][2:0] flags);
+    logic [N-1:0] /*marker:one*/one, /*marker:other*/other;
+    logic [N-1:0][1:0] /*marker:two*/two;
+    always_comb begin
+        for (int fmt = 0; fmt < N; fmt++) begin
+            one[fmt] = flags[fmt][0];
+            two[fmt] = flags[fmt][1:0];
+        end
+        for (int k = 0; k < N; k++) begin
+            other[k] = flags[k][2];
+            one[k] = other[k];
+        end
+    end
+endmodule
+"#,
+            "/split.sv",
+        );
+        for (marker, count) in [("one", 1), ("two", 1), ("other", 0)] {
+            let trace = host.make_analysis().trace_file_assignments(
+                position(file, &markers, marker),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 1, max_signals: 32, max_assignments: 32 },
+            ).unwrap().unwrap();
+            let supported = trace.assignments.iter()
+                .filter(|a| a.inputs.iter().any(|input| input.loop_index.is_some()))
+                .count();
+            assert_eq!(supported, count, "{marker}");
+        }
+    }
+
+    #[test]
+    fn memory_filename_guard_requires_adjacent_sequential_statements() {
+        let (host, file, _, markers) = setup_marked_with_path(
+            r#"
+module top;
+    string image;
+    logic [31:0] /*marker:memory*/memory [0:63];
+    initial begin
+        if (!$value$plusargs("image=%s", image)) $fatal(1);
+        $readmemh(image, memory, 32);
+        if (!$value$plusargs("image=%s", image)) $fatal(1);
+        image = "alternate";
+        $readmemb(image, memory);
+        fork
+            if (!$value$plusargs("image=%s", image)) $fatal(1);
+            $readmemh(image, memory);
+        join
+    end
+endmodule
+"#,
+            "/trace.sv",
+        );
+        let trace = host.make_analysis()
+            .trace_file_assignments(
+                position(file, &markers, "memory"),
+                TraceDirection::Drivers,
+                TraceBudget { max_depth: 1, max_signals: 32, max_assignments: 32 },
+            )
+            .unwrap()
+            .unwrap();
+        let mut loads: Vec<_> = trace.assignments.iter()
+            .filter(|relation| relation.kind == AssignmentKind::SubroutineCall)
+            .collect();
+        loads.sort_by_key(|relation| relation.location.range.start());
+        assert_eq!(loads.len(), 3);
+        assert!(loads[0].preceding_runtime_guard.is_some());
+        assert!(loads[1..].iter().all(|load| load.preceding_runtime_guard.is_none()));
     }
 
     #[test]

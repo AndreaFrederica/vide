@@ -192,7 +192,7 @@ pub fn macro_files_at_offset(
             }
         };
         let parsed = db.parsed_compilation_unit(model_file);
-        if parsed.preprocessor_trace.is_none() {
+        if parsed.preprocessor_directives().is_none() {
             tracing::warn!(
                 ?file_id,
                 ?model_file,
@@ -264,7 +264,7 @@ pub fn macro_files_for_file(db: &dyn PreprocDb, file_id: FileId) -> Vec<MacroFil
             }
         };
         let parsed = db.parsed_compilation_unit(model_file);
-        if parsed.preprocessor_trace.is_none() {
+        if parsed.preprocessor_directives().is_none() {
             tracing::warn!(
                 ?file_id,
                 ?model_file,
@@ -401,7 +401,7 @@ pub fn macro_file_expansion(
         return None;
     };
     let parsed = db.parsed_compilation_unit(call_loc.model_file);
-    let Some(trace) = parsed.preprocessor_trace.as_ref() else {
+    let Some(ref trace) = parsed.preprocessor_trace() else {
         tracing::warn!(?macro_file, "macro expansion has no preprocessor trace");
         return None;
     };
@@ -451,7 +451,7 @@ fn macro_expansion(db: &dyn PreprocDb, macro_file: MacroFileId) -> ExpandResult<
         );
     };
     let parsed = db.parsed_compilation_unit(call_loc.model_file);
-    let Some(trace) = parsed.preprocessor_trace.as_ref() else {
+    let Some(ref trace) = parsed.preprocessor_trace() else {
         return expansion_error(
             String::new(),
             ExpansionSourceMap::empty(),
@@ -621,7 +621,7 @@ pub(crate) fn trace_index_query(
 ) -> Arc<TraceIndex> {
     let model_file = key.file_id(db);
     let parsed = db.parsed_compilation_unit(model_file);
-    match parsed.preprocessor_trace.as_ref() {
+    match parsed.preprocessor_trace().as_ref() {
         Some(trace) => Arc::new(TraceIndex::new(trace)),
         None => Arc::new(TraceIndex::default()),
     }

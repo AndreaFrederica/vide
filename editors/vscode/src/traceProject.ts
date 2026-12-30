@@ -81,6 +81,9 @@ export async function openTraceProject(
       rootUri: uri,
       workspaceFolders: [{ name: basename(root), uri }],
       capabilities: { general: { positionEncodings: ['utf-16'] } },
+      // This private session serves trace requests. The editor's own server
+      // already computes workspace diagnostics for open documents.
+      initializationOptions: { diagnostics: { semantic: { enable: false } } },
     });
     if (initial.capabilities.experimental?.videTrace?.orderedProjectSources !== true) {
       throw new Error('The VIDE language server needs ordered trace project support.');
@@ -107,13 +110,16 @@ export async function openTraceProject(
     clearTimeout(timer);
   }
 
+  // The first driver/load query also builds the semantic index, after the
+  // project-loaded notification. Large simulation filelists can take over a minute.
+  let indexed = false;
   async function trace<P, R>(
     method: RequestType<P, R, void>,
     params: P,
     token?: vscode.CancellationToken,
   ) {
     if (closed) throw new Error('VIDE trace project is closed.');
-    return runTraceRequest(async (requestToken) => {
+    const result = await runTraceRequest(async (requestToken) => {
       while (!requestToken.isCancellationRequested) {
         try {
           return await connection.sendRequest(method, params, requestToken);
@@ -125,7 +131,9 @@ export async function openTraceProject(
         }
       }
       throw new Error('The VIDE RTL trace was cancelled.');
-    }, token);
+    }, token, indexed ? undefined : 120_000);
+    if (method.method === traceDrivers.method || method.method === traceLoads.method) indexed = true;
+    return result;
   }
 
   return {

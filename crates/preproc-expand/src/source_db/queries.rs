@@ -86,17 +86,18 @@ pub(crate) fn source_preproc_model(
 
     let profile_id = db.file_compilation_profile(file_id);
     let preprocess = db.preprocess_for_source_file(file_id);
-    let options = syntax_tree_options_for_file(db, file_id);
-    let Some(trace) = db.parsed_compilation_unit(file_id).preprocessor_trace else {
+    let unit = db.parsed_compilation_unit(file_id);
+    let Some(trace) = unit.preprocessor_directives() else {
         return Arc::new(Err(SourcePreprocQueryError::TraceUnavailable));
     };
 
+    let buffers = db.include_buffers_for_profile(profile_id);
     let source_map =
-        match source_preproc_file_ids(db, file_id, profile_id, &trace, &options, &preprocess) {
+        match source_preproc_file_ids(db, file_id, profile_id, trace, &buffers, &preprocess) {
             Ok(source_map) => source_map,
             Err(err) => return Arc::new(Err(err)),
         };
-    let model = match SourcePreprocModel::from_trace((*trace).clone()) {
+    let model = match SourcePreprocModel::from_trace(trace.clone_directives()) {
         Ok(model) => model,
         Err(err) => return Arc::new(Err(SourcePreprocQueryError::Model(err))),
     };

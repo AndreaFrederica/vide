@@ -25,6 +25,7 @@
 
 namespace slang_sys::syntax {
 
+    struct RawSyntaxRange;
     struct RawTrace;
     struct RawTraceEmittedToken;
     struct RawSVInt;
@@ -150,37 +151,13 @@ namespace slang_sys::syntax {
             std::size_t expected_syntax_offset,
             bool has_expected_syntax_offset
         );
-        RawTrace syntax_tree_preprocessor_trace(const SyntaxTree &tree);
+        RawTrace syntax_tree_preprocessor_trace(const SyntaxTree &tree, bool emit_tokens);
     } // namespace tree
 
     namespace node {
         uint16_t syntax_node_kind(const SyntaxNode *node);
-        bool syntax_node_range_valid(const SyntaxNode *node);
-        uint32_t syntax_node_range_start_buffer_id(const SyntaxNode *node);
-        std::size_t syntax_node_range_start_offset(const SyntaxNode *node);
-        uint32_t syntax_node_range_end_buffer_id(const SyntaxNode *node);
-        std::size_t syntax_node_range_end_offset(const SyntaxNode *node);
-        bool syntax_node_range_with_context_valid(
-            const SyntaxNode *node,
-            const SyntaxNode *context,
-            const SyntaxTree &owner
-        );
-        uint32_t syntax_node_range_with_context_start_buffer_id(
-            const SyntaxNode *node,
-            const SyntaxNode *context,
-            const SyntaxTree &owner
-        );
-        std::size_t syntax_node_range_with_context_start_offset(
-            const SyntaxNode *node,
-            const SyntaxNode *context,
-            const SyntaxTree &owner
-        );
-        uint32_t syntax_node_range_with_context_end_buffer_id(
-            const SyntaxNode *node,
-            const SyntaxNode *context,
-            const SyntaxTree &owner
-        );
-        std::size_t syntax_node_range_with_context_end_offset(
+        RawSyntaxRange syntax_node_range(const SyntaxNode *node);
+        RawSyntaxRange syntax_node_range_with_context(
             const SyntaxNode *node,
             const SyntaxNode *context,
             const SyntaxTree &owner
@@ -195,32 +172,8 @@ namespace slang_sys::syntax {
 
     namespace token {
         uint16_t syntax_token_kind(const SyntaxToken *token);
-        bool syntax_token_range_valid(const SyntaxToken *token);
-        uint32_t syntax_token_range_start_buffer_id(const SyntaxToken *token);
-        std::size_t syntax_token_range_start_offset(const SyntaxToken *token);
-        uint32_t syntax_token_range_end_buffer_id(const SyntaxToken *token);
-        std::size_t syntax_token_range_end_offset(const SyntaxToken *token);
-        bool syntax_token_range_with_context_valid(
-            const SyntaxToken *token,
-            const SyntaxNode *context,
-            const SyntaxTree &owner
-        );
-        uint32_t syntax_token_range_with_context_start_buffer_id(
-            const SyntaxToken *token,
-            const SyntaxNode *context,
-            const SyntaxTree &owner
-        );
-        std::size_t syntax_token_range_with_context_start_offset(
-            const SyntaxToken *token,
-            const SyntaxNode *context,
-            const SyntaxTree &owner
-        );
-        uint32_t syntax_token_range_with_context_end_buffer_id(
-            const SyntaxToken *token,
-            const SyntaxNode *context,
-            const SyntaxTree &owner
-        );
-        std::size_t syntax_token_range_with_context_end_offset(
+        RawSyntaxRange syntax_token_range(const SyntaxToken *token);
+        RawSyntaxRange syntax_token_range_with_context(
             const SyntaxToken *token,
             const SyntaxNode *context,
             const SyntaxTree &owner

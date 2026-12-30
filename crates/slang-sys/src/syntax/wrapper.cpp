@@ -30,6 +30,13 @@ namespace slang_sys::syntax::helper {
                range.end().valid();
     }
 
+    static RawSyntaxRange syntax_range(slang::SourceRange range) {
+        if (!source_range_valid(range))
+            return {};
+        return { range.start().buffer().getId(), range.start().offset(),
+                 range.end().buffer().getId(), range.end().offset(), true };
+    }
+
     static const SyntaxNode *find_root(const SyntaxNode *node) {
         while (node && node->parent.get())
             node = node->parent.get();
@@ -54,6 +61,12 @@ namespace slang_sys::syntax::helper {
         auto root_range = root->sourceRange();
         if (!source_range_valid(root_range))
             return slang::SourceRange::NoLocation;
+
+        // The common case already uses the display buffer. Only expanded
+        // locations need Slang's macro argument and expansion mapping.
+        auto buffer = root_range.start().buffer();
+        if (range.start().buffer() == buffer && range.end().buffer() == buffer)
+            return range;
 
         slang::DiagnosticEngine engine(owner.session->source_manager);
         slang::SmallVector<slang::SourceRange> mapped;
@@ -741,56 +754,32 @@ namespace slang_sys::syntax::tree {
         return std::string(value.data(), value.size());
     }
 
-    struct TraceCallKey {
-        uint32_t buffer_id;
-        size_t start;
-        size_t end;
-        bool operator==(const TraceCallKey& other) const {
-            return buffer_id == other.buffer_id && start == other.start && end == other.end;
-        }
-    };
-
-    struct TraceCallKeyHash {
-        size_t operator()(const TraceCallKey& key) const {
-            return std::hash<uint32_t>()(key.buffer_id) ^
-                   (std::hash<size_t>()(key.start) << 1) ^
-                   (std::hash<size_t>()(key.end) << 2);
-        }
-    };
-
     struct TraceCallInfo {
         uint32_t call_id;
         uint32_t expansion_id;
         RawTraceSourceRange source_range;
     };
 
-    TraceCallKey call_key(RawTraceSourceRange range) {
-        return TraceCallKey { range.buffer_id, range.range_start, range.range_end };
-    }
+    using TraceCalls = std::unordered_map<slang::SourceLocation, TraceCallInfo>;
 
     const TraceCallInfo *find_call_at_location(
         slang::SourceLocation location,
-        const std::unordered_map<TraceCallKey, TraceCallInfo, TraceCallKeyHash> &calls,
+        const TraceCalls &calls,
         RawTraceSourceRange &call_range
     ) {
         if (!location.valid())
             return nullptr;
-        const TraceCallInfo *result = nullptr;
-        for (const auto &[key, value] : calls) {
-            if (key.buffer_id == location.buffer().getId() && key.start == location.offset()) {
-                if (result)
-                    throw std::logic_error("Slang macro location matches multiple macro calls");
-                call_range = value.source_range;
-                result = &value;
-            }
-        }
-        return result;
+        auto call = calls.find(location);
+        if (call == calls.end())
+            return nullptr;
+        call_range = call->second.source_range;
+        return &call->second;
     }
 
     const TraceCallInfo *find_call(
         const slang::SourceManager &source_manager,
         slang::SourceLocation location,
-        const std::unordered_map<TraceCallKey, TraceCallInfo, TraceCallKeyHash> &calls,
+        const TraceCalls &calls,
         const std::unordered_map<uint32_t, uint32_t> &call_by_buffer,
         const std::unordered_map<uint32_t, TraceCallInfo> &call_info,
         RawTraceSourceRange &call_range
@@ -818,7 +807,7 @@ namespace slang_sys::syntax::tree {
         const slang::SourceManager &source_manager,
         slang::SourceLocation location,
         uint32_t child_call_id,
-        const std::unordered_map<TraceCallKey, TraceCallInfo, TraceCallKeyHash> &calls,
+        const TraceCalls &calls,
         const std::unordered_map<uint32_t, uint32_t> &call_by_buffer,
         const std::unordered_map<uint32_t, TraceCallInfo> &call_info,
         RawTraceSourceRange &call_range
@@ -864,7 +853,7 @@ namespace slang_sys::syntax::tree {
         slang::parsing::Token token,
         const slang::SourceManager& source_manager,
         uint32_t emitted_index,
-        const std::unordered_map<TraceCallKey, TraceCallInfo, TraceCallKeyHash>& calls,
+        const TraceCalls& calls,
         const std::unordered_map<uint32_t, uint32_t>& call_by_buffer,
         const std::unordered_map<uint32_t, TraceCallInfo>& call_info,
         const std::unordered_map<uint32_t, slang::parsing::MacroUsageOrigin>& call_origins,
@@ -1015,7 +1004,7 @@ namespace slang_sys::syntax::tree {
 
     } // namespace
 
-    RawTrace syntax_tree_preprocessor_trace(const SyntaxTree& tree) {
+    RawTrace syntax_tree_preprocessor_trace(const SyntaxTree& tree, bool emit_tokens) {
         RawTrace result {
             syntax_tree_root_buffer_id(tree),
             rust::Vec<RawTraceSourceBuffer>(),
@@ -1040,13 +1029,13 @@ namespace slang_sys::syntax::tree {
         for (auto include : tree.tree->getIncludeDirectives())
             source_buffer_ids.insert(include.buffer.id.getId());
         for (auto* node : nodes) {
-            add_source_range_buffer(node->sourceRange());
-            add_source_range_buffer(
-                tree.session->source_manager.getFullyOriginalRange(node->sourceRange()));
+            const auto range = node->sourceRange();
+            add_source_range_buffer(range);
+            add_source_range_buffer(tree.session->source_manager.getFullyOriginalRange(range));
         }
 
         std::unordered_map<const slang::syntax::SyntaxNode*, uint32_t> event_ids;
-        std::unordered_map<TraceCallKey, TraceCallInfo, TraceCallKeyHash> calls;
+        TraceCalls calls;
         std::unordered_map<const slang::syntax::DefineDirectiveSyntax*, uint32_t> definitions;
         std::unordered_map<const slang::syntax::SyntaxNode*, slang::parsing::MacroUsageOrigin>
             macro_origins;
@@ -1134,10 +1123,16 @@ namespace slang_sys::syntax::tree {
             } else if (kind == slang::syntax::SyntaxKind::MacroUsage) {
                 auto& usage = node->as<slang::syntax::MacroUsageSyntax>();
                 auto name = trace_macro_name(usage.directive);
-                event.range = trace_range(tree.session->source_manager.getFullyOriginalRange(
-                    node->sourceRange()));
                 event.name = trace_token_with_original_range(
                     usage.directive, tree.session->source_manager);
+                // A forwarding macro can supply the name while its caller supplies
+                // the argument list. Mapping both ends back to the same file can
+                // then span unrelated lines between the definition and invocation.
+                auto range = node->sourceRange();
+                event.range = trace_range(tree.session->source_manager.getFullyOriginalRange(range));
+                if (range.start().buffer() != range.end().buffer() || !event.range.has_range ||
+                    event.range.range_start > event.range.range_end)
+                    event.range = event.name.range;
                 auto call_id = next_call++;
                 if (auto origin = macro_origins.find(node); origin != macro_origins.end()) {
                     event.macro_origin = static_cast<uint8_t>(origin->second);
@@ -1151,11 +1146,8 @@ namespace slang_sys::syntax::tree {
                 event.macro_expansion_id = call_id;
                 event.has_macro_expansion_id = true;
                 call_event_locations.emplace_back(result.events.size(), usage.directive.location());
-                auto range = trace_range(node->sourceRange());
-                if (!range.has_range)
-                    throw std::logic_error("Slang macro usage has no source range");
-                auto insertion =
-                    calls.emplace(call_key(range), TraceCallInfo { call_id, call_id, event.range });
+                auto insertion = calls.emplace(
+                    usage.directive.location(), TraceCallInfo { call_id, call_id, event.range });
                 if (!insertion.second) {
                     // A macro used at a definition-site position (for example inside a
                     // formal parameter default value) is expanded once per enclosing call
@@ -1260,6 +1252,10 @@ namespace slang_sys::syntax::tree {
                     add_source_range_buffer(tree.session->source_manager.getFullyOriginalRange(
                         tree.session->source_manager.getExpansionRange(token.location())));
             }
+            // Include discovery needs every source buffer and directive but
+            // never consumes the expanded stream or its per-token origins.
+            if (!emit_tokens)
+                continue;
             auto range = trace_range(token.range());
             if (!range.has_range)
                 continue;
@@ -1340,7 +1336,7 @@ namespace slang_sys::syntax::tree {
         const SyntaxNode *context,
         const SyntaxTree &owner
     ) {
-        auto trace = syntax_tree_preprocessor_trace(owner);
+        auto trace = syntax_tree_preprocessor_trace(owner, true);
         auto index = trace_emitted_token_index_for_target(target, context, owner, &trace);
         if (!index) {
             auto raw = target->rawText();
@@ -1365,64 +1361,16 @@ namespace slang_sys::syntax::node {
         return static_cast<uint16_t>(node->kind);
     }
 
-    bool syntax_node_range_valid(const SyntaxNode *node) {
-        return helper::source_range_valid(helper::node_range(node));
+    RawSyntaxRange syntax_node_range(const SyntaxNode *node) {
+        return helper::syntax_range(helper::node_range(node));
     }
 
-    uint32_t syntax_node_range_start_buffer_id(const SyntaxNode *node) {
-        return helper::node_range(node).start().buffer().getId();
-    }
-
-    std::size_t syntax_node_range_start_offset(const SyntaxNode *node) {
-        return helper::node_range(node).start().offset();
-    }
-
-    uint32_t syntax_node_range_end_buffer_id(const SyntaxNode *node) {
-        return helper::node_range(node).end().buffer().getId();
-    }
-
-    std::size_t syntax_node_range_end_offset(const SyntaxNode *node) {
-        return helper::node_range(node).end().offset();
-    }
-
-    bool syntax_node_range_with_context_valid(
+    RawSyntaxRange syntax_node_range_with_context(
         const SyntaxNode *node,
         const SyntaxNode *context,
         const SyntaxTree &owner
     ) {
-        return helper::source_range_valid(helper::node_range_with_context(node, context, owner));
-    }
-
-    uint32_t syntax_node_range_with_context_start_buffer_id(
-        const SyntaxNode *node,
-        const SyntaxNode *context,
-        const SyntaxTree &owner
-    ) {
-        return helper::node_range_with_context(node, context, owner).start().buffer().getId();
-    }
-
-    std::size_t syntax_node_range_with_context_start_offset(
-        const SyntaxNode *node,
-        const SyntaxNode *context,
-        const SyntaxTree &owner
-    ) {
-        return helper::node_range_with_context(node, context, owner).start().offset();
-    }
-
-    uint32_t syntax_node_range_with_context_end_buffer_id(
-        const SyntaxNode *node,
-        const SyntaxNode *context,
-        const SyntaxTree &owner
-    ) {
-        return helper::node_range_with_context(node, context, owner).end().buffer().getId();
-    }
-
-    std::size_t syntax_node_range_with_context_end_offset(
-        const SyntaxNode *node,
-        const SyntaxNode *context,
-        const SyntaxTree &owner
-    ) {
-        return helper::node_range_with_context(node, context, owner).end().offset();
+        return helper::syntax_range(helper::node_range_with_context(node, context, owner));
     }
 
     const SyntaxNode *syntax_node_parent(const SyntaxNode *node) {
@@ -1461,64 +1409,16 @@ namespace slang_sys::syntax::token {
         return static_cast<uint16_t>(token->kind);
     }
 
-    bool syntax_token_range_valid(const SyntaxToken *token) {
-        return helper::source_range_valid(helper::token_range(token));
+    RawSyntaxRange syntax_token_range(const SyntaxToken *token) {
+        return helper::syntax_range(helper::token_range(token));
     }
 
-    uint32_t syntax_token_range_start_buffer_id(const SyntaxToken *token) {
-        return helper::token_range(token).start().buffer().getId();
-    }
-
-    std::size_t syntax_token_range_start_offset(const SyntaxToken *token) {
-        return helper::token_range(token).start().offset();
-    }
-
-    uint32_t syntax_token_range_end_buffer_id(const SyntaxToken *token) {
-        return helper::token_range(token).end().buffer().getId();
-    }
-
-    std::size_t syntax_token_range_end_offset(const SyntaxToken *token) {
-        return helper::token_range(token).end().offset();
-    }
-
-    bool syntax_token_range_with_context_valid(
+    RawSyntaxRange syntax_token_range_with_context(
         const SyntaxToken *token,
         const SyntaxNode *context,
         const SyntaxTree &owner
     ) {
-        return helper::source_range_valid(helper::token_range_with_context(token, context, owner));
-    }
-
-    uint32_t syntax_token_range_with_context_start_buffer_id(
-        const SyntaxToken *token,
-        const SyntaxNode *context,
-        const SyntaxTree &owner
-    ) {
-        return helper::token_range_with_context(token, context, owner).start().buffer().getId();
-    }
-
-    std::size_t syntax_token_range_with_context_start_offset(
-        const SyntaxToken *token,
-        const SyntaxNode *context,
-        const SyntaxTree &owner
-    ) {
-        return helper::token_range_with_context(token, context, owner).start().offset();
-    }
-
-    uint32_t syntax_token_range_with_context_end_buffer_id(
-        const SyntaxToken *token,
-        const SyntaxNode *context,
-        const SyntaxTree &owner
-    ) {
-        return helper::token_range_with_context(token, context, owner).end().buffer().getId();
-    }
-
-    std::size_t syntax_token_range_with_context_end_offset(
-        const SyntaxToken *token,
-        const SyntaxNode *context,
-        const SyntaxTree &owner
-    ) {
-        return helper::token_range_with_context(token, context, owner).end().offset();
+        return helper::syntax_range(helper::token_range_with_context(token, context, owner));
     }
 
     rust::String syntax_token_value_text(const SyntaxToken *token) {

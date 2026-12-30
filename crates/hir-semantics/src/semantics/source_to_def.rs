@@ -98,6 +98,9 @@ fn container_to_def(
     if let Some(block) = ast::BlockStatement::cast(node) {
         return block_to_def(db, file_id, block);
     }
+    if hir_def::owner::is_for_declaration_scope(node) {
+        return owner_for_node(db, file_id, node, OwnerKind::Block);
+    }
     if ast::ProceduralBlock::can_cast(node.kind()) {
         return owner_container(db, file_id, node, OwnerKind::ProceduralBlock);
     }

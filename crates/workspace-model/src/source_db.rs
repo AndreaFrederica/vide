@@ -21,7 +21,7 @@ impl SourceFileKind {
             }
             Some((_, Some(ext))) if ext.eq_ignore_ascii_case("map") => Self::LibraryMap,
             Some((_, Some(ext)))
-                if ["vh", "svh", "svi"].iter().any(|header| ext.eq_ignore_ascii_case(header)) =>
+                if ["vh", "svh", "svi", "svp"].iter().any(|header| ext.eq_ignore_ascii_case(header)) =>
             {
                 Self::IncludeHeader
             }

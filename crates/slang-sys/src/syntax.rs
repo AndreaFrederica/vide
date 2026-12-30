@@ -68,6 +68,31 @@ endmodule
     }
 
     #[test]
+    fn forwarded_macro_name_and_arguments_can_come_from_different_buffers() {
+        let source = "`define PASS(x) x\n`define FORWARD `PASS\n\
+                      module m; wire y = `FORWARD(1); endmodule\n";
+        let parsed = SyntaxTree::from_file_in_memory_with_options_and_trace(
+            source,
+            "source",
+            "source.sv",
+            &Default::default(),
+        );
+        let trace = parsed.preprocessor_trace;
+        let calls: Vec<_> =
+            trace.events.iter().filter(|event| event.macro_call_id.is_some()).collect();
+        assert_eq!(calls.len(), 2);
+        let inner =
+            calls.iter().find(|call| call.name.as_ref().unwrap().raw_text == "`PASS").unwrap();
+        let outer =
+            calls.iter().find(|call| call.name.as_ref().unwrap().raw_text == "`FORWARD").unwrap();
+        assert_eq!(inner.parent_macro_expansion_id, outer.macro_expansion_id);
+        let span = inner.range.as_ref().unwrap();
+        assert_eq!(span.buffer_id, trace.root_buffer_id);
+        assert_eq!(&source[span.range.clone()], "`PASS");
+        assert_eq!(inner.arguments[0].tokens[0].raw_text, "1");
+    }
+
+    #[test]
     fn predefine_source_buffers_use_logical_api_origin() {
         let options = SyntaxTreeOptions {
             predefines: vec!["FEATURE=1".to_owned()],

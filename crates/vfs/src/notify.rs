@@ -115,8 +115,12 @@ impl NotifyActor {
                         self.watcher = None;
                         if !config.watch.is_empty() {
                             let (watcher_sender, watcher_receiver) = unbounded();
-                            let watcher_config =
-                                Config::default().with_poll_interval(Duration::from_secs(1));
+                            // load_entry already follows valid source links and registers
+                            // those directories. A second recursive walk through links can
+                            // remap an ancestor watch to a simulator's log-directory alias.
+                            let watcher_config = Config::default()
+                                .with_follow_symlinks(false)
+                                .with_poll_interval(Duration::from_secs(1));
                             let watcher = BackendWatcher::new(
                                 move |event| {
                                     // A disconnected receiver means the actor was dropped. Do not
@@ -433,6 +437,48 @@ mod tests {
 
     use super::NotifyHandle;
     use crate::loader::{self, Handle as _, LoadingProgress};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_keeps_source_path_when_a_log_directory_links_to_the_project() {
+        let tmp = tempdir().unwrap();
+        let log = tmp.path().join("verdiLog");
+        std::fs::create_dir(&log).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), log.join(".verdi_onesearch_elabdir")).unwrap();
+        let file = tmp.path().join("top.sv");
+        std::fs::write(&file, "module top; endmodule\n").unwrap();
+        let root = AbsPathBuf::try_from(Utf8PathBuf::from_path_buf(tmp.path().into()).unwrap())
+            .unwrap();
+        let (sender, receiver) = unbounded();
+        let mut handle = NotifyHandle::spawn(sender);
+        handle.set_config(loader::Config {
+            version: 1,
+            load: vec![loader::Entry::Directories(loader::Directories {
+                extensions: vec!["sv".to_owned()],
+                include: vec![root],
+                exclude: vec![],
+            })],
+            watch: vec![0],
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let edited = "module edited; endmodule\n";
+        loop {
+            match receiver.recv_deadline(deadline).unwrap() {
+                loader::Message::Progress { n_done: LoadingProgress::Finished, .. } => {
+                    std::fs::write(&file, edited).unwrap();
+                }
+                loader::Message::Changed { files } => {
+                    for (path, contents) in files {
+                        assert_eq!(path.as_str(), file.to_str().unwrap());
+                        if contents.as_deref() == Some(edited.as_bytes()) {
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     #[test]
     fn watcher_setup_finishes_loading() {

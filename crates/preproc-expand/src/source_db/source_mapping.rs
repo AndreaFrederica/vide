@@ -7,14 +7,13 @@ pub(crate) fn source_preproc_file_ids(
     file_id: FileId,
     profile_id: Option<CompilationProfileId>,
     trace: &Trace,
-    options: &SyntaxTreeOptions,
+    include_buffers: &[SyntaxTreeBuffer],
     preprocess: &PreprocessConfig,
 ) -> Result<PreprocSourceMap, SourcePreprocQueryError> {
     let mut source_map = PreprocSourceMap::default();
     let path_file_ids = path_file_ids(db);
     let root_source = PreprocSourceId::from(trace.root_buffer_id);
     source_map.insert_real_file(root_source, file_id, db.file_text(file_id).len());
-    let include_buffer_texts = include_buffer_texts_by_path(options);
     let predefine_sources = trace
         .source_buffers
         .iter()
@@ -42,7 +41,9 @@ pub(crate) fn source_preproc_file_ids(
                     continue;
                 }
 
-                if let Some(text) = include_buffer_texts.get(&source.path) {
+                // Only detached virtual includes need a buffer lookup. Avoid
+                // copying all project headers for every compilation root.
+                if let Some(buffer) = include_buffers.iter().find(|b| b.path == source.path) {
                     let path =
                         preproc_virtual_include_buffer_path(profile_id, source_id, &source.path);
                     let file_id = materialized_preproc_virtual_file_id(db, &path);
@@ -51,7 +52,7 @@ pub(crate) fn source_preproc_file_ids(
                         file_id,
                         path,
                         PreprocVirtualOrigin::ExternalIncludeBuffer { source: source_id },
-                        text.len(),
+                        buffer.text.len(),
                     );
                     continue;
                 }
@@ -237,14 +238,6 @@ fn sanitize_path_segment(input: &str) -> String {
     if out.is_empty() { "unnamed".to_owned() } else { out }
 }
 
-fn include_buffer_texts_by_path(options: &SyntaxTreeOptions) -> FxHashMap<String, String> {
-    options
-        .include_buffers
-        .iter()
-        .map(|buffer| (buffer.path.clone(), buffer.text.clone()))
-        .collect()
-}
-
 pub(crate) fn materialized_predefine_text(predefine: &str) -> String {
     let mut definition = predefine.to_owned();
     if let Some(index) = definition.find('=') {
@@ -409,18 +402,24 @@ fn decode_manifest_predefine_source(text: &str) -> Option<String> {
 }
 
 fn materialized_preproc_virtual_file_id(db: &dyn PreprocDb, path: &VfsPath) -> Option<FileId> {
-    file_id_for_vfs_path(db, path)
+    virtual_file_ids(db).get(path).copied()
 }
 
-fn file_id_for_vfs_path(db: &dyn PreprocDb, path: &VfsPath) -> Option<FileId> {
+// Every model in a profile can reference the same virtual predefines file.
+// Index it once per VFS revision, including the common case where it is absent.
+#[salsa::tracked(returns(clone))]
+fn virtual_file_ids(db: &dyn PreprocDb) -> Arc<FxHashMap<VfsPath, FileId>> {
+    let mut paths = FxHashMap::default();
     for file_id in db.files().iter().copied() {
         let source_root_id = db.source_root_id(file_id);
         let source_root = db.source_root(source_root_id);
-        if source_root.path_for_file(&file_id) == Some(path) {
-            return Some(file_id);
+        if let Some(path) = source_root.path_for_file(&file_id)
+            && path.as_path().is_none()
+        {
+            paths.entry(path.clone()).or_insert(file_id);
         }
     }
-    None
+    Arc::new(paths)
 }
 
 /// Shift a range by `range_offset`. This and [`unshift_text_size`] are the

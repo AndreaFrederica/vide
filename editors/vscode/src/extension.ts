@@ -1146,11 +1146,11 @@ export async function deactivate(): Promise<void> {
   qiheProgressNotifications.clear();
   activeQiheTokens.clear();
 
-  if (outputChannel) {
-    log('[INFO] Vide extension deactivating...');
-  }
+  // VS Code disposes subscriptions while the language server is shutting down.
+  // Late notifications and the stop callback must not write to disposed UI.
+  outputChannel = undefined;
+  qiheOutputChannel = undefined;
+  videStatusController = undefined;
+  qiheStatusBarItem = undefined;
   await stopClient();
-  if (outputChannel) {
-    log('[INFO] Vide extension deactivated');
-  }
 }

@@ -24,7 +24,7 @@ use crate::{
 #[derive(Clone)]
 pub struct SyntaxTree {
     pub(crate) raw: SharedPtr<ffi::SyntaxTree>,
-    preprocessor_trace_cache: Arc<OnceLock<crate::preproc::Trace>>,
+    preprocessor_trace_cache: Arc<OnceLock<Arc<crate::preproc::Trace>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,18 +262,28 @@ impl SyntaxTree {
             .collect()
     }
 
-    pub fn preprocessor_trace(&self) -> crate::preproc::Trace {
+    /// Share the emitted token stream between the tree and compilation index.
+    /// A large profile can contain millions of tokens across its roots.
+    pub fn preprocessor_trace(&self) -> Arc<crate::preproc::Trace> {
         self.preprocessor_trace_cache
             .get_or_init(|| {
-                crate::preproc::Trace::from_raw(ffi::syntax_tree_preprocessor_trace(
-                    self.raw.as_ref().expect("Slang returned a null syntax tree"),
-                ))
+                let tree = self.raw.as_ref().expect("Slang returned a null syntax tree");
+                Arc::new(crate::preproc::Trace::from_raw(ffi::syntax_tree_preprocessor_trace(
+                    tree, true,
+                )))
             })
             .clone()
     }
 
+    /// Project directives and source buffers without materializing the
+    /// emitted token stream for every file in a compilation profile.
+    pub fn preprocessor_directives(&self) -> crate::preproc::Trace {
+        let tree = self.raw.as_ref().expect("Slang returned a null syntax tree");
+        crate::preproc::Trace::from_raw(ffi::syntax_tree_preprocessor_trace(tree, false))
+    }
+
     fn build_preprocessor_trace(&self) -> crate::preproc::Trace {
-        self.preprocessor_trace()
+        self.preprocessor_trace().as_ref().clone()
     }
 
     pub fn buffer_id(&self) -> u32 {
@@ -281,10 +291,9 @@ impl SyntaxTree {
     }
 
     pub fn buffer_ids(&self) -> SyntaxTreeBufferIds {
-        let trace = self.preprocessor_trace();
-        SyntaxTreeBufferIds {
-            root_buffer_id: trace.root_buffer_id,
-            source_buffers: trace.source_buffers,
+        match self.preprocessor_trace_cache.get() {
+            Some(trace) => trace.buffer_ids(),
+            None => self.preprocessor_directives().buffer_ids(),
         }
     }
 }
@@ -508,6 +517,24 @@ mod tests {
         syntax::SyntaxKind,
         token::{TokenKind, TriviaKind},
     };
+
+    #[test]
+    fn include_scan_preserves_directives_and_leaves_the_full_trace_lazy() {
+        let text = "`define ID(x) x\n`ifdef ON\n`include \"tap.svh\"\n`endif\nmodule m; wire `ID(a); endmodule";
+        let options = SyntaxTreeOptions {
+            predefines: vec!["ON".to_string()],
+            ..SyntaxTreeOptions::without_include_expansion()
+        };
+        let tree = SyntaxTree::from_file_in_memory_with_options(text, "m.sv", "m.sv", &options);
+        let directives = tree.preprocessor_directives();
+        assert_eq!(tree.buffer_ids(), directives.buffer_ids());
+        assert!(tree.preprocessor_trace_cache.get().is_none());
+        assert!(directives.emitted_tokens.is_empty());
+        assert!(!directives.events.is_empty());
+        let full = tree.preprocessor_trace();
+        assert!(!full.emitted_tokens.is_empty());
+        assert_eq!(directives, full.clone_directives());
+    }
 
     #[test]
     fn parser_metadata_is_authoritative() {

@@ -211,11 +211,23 @@ impl AnalysisSnapshot {
         self.with_db(|db| db.compilation_plan_for_root(db.source_root_id(file_id)))
     }
 
+    /// Identifies the plan and included sources only within this server snapshot.
+    pub fn trace_compilation_key(&self, file_id: FileId) -> Cancellable<String> {
+        let revision = self.snapshot_id().get();
+        self.with_db(|db| {
+            let root = db.source_root_id(file_id);
+            match db.shared_plan_profile(root) {
+                Some(profile) => format!("{revision}/profile/{}", profile.0),
+                None => format!("{revision}/root/{}", root.0),
+            }
+        })
+    }
+
     pub fn trace_compilation_files(
         &self,
         file_id: FileId,
         plan: &CompilationPlan,
-    ) -> Cancellable<(Vec<FileId>, bool)> {
+    ) -> Cancellable<preproc_expand::db::TraceCompilationFiles> {
         self.with_db(|db| db.trace_compilation_files(file_id, plan))
     }
 }

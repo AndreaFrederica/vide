@@ -18,7 +18,7 @@ pub(in crate::preproc) fn diagnostic_target_for_call(
         return Ok(None);
     };
     let parsed = db.parsed_compilation_unit(model_file);
-    let Some(trace) = parsed.preprocessor_trace.as_ref() else {
+    let Some(ref trace) = parsed.preprocessor_trace() else {
         return Ok(None);
     };
     let Some(emitted_range) = db.trace_index(model_file).emitted_range_for_call(trace_call) else {

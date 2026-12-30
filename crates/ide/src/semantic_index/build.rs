@@ -340,6 +340,7 @@ fn is_container_node(node: &SyntaxNode<'_>) -> bool {
         || ast::CovergroupDeclaration::cast(*node).is_some()
         || ast::ClockingDeclaration::cast(*node).is_some()
         || ast::BlockStatement::cast(*node).is_some()
+        || hir_def::owner::is_for_declaration_scope(*node)
         || ast::ProceduralBlock::cast(*node).is_some()
         || ast::FunctionDeclaration::cast(*node).is_some()
         || ast::CompilationUnit::cast(*node).is_some()
@@ -368,6 +369,8 @@ fn container_id_for_node<'tree>(
         Some(OwnerKind::ProceduralBlock)
     } else if let Some(block) = ast::BlockStatement::cast(node) {
         return sema.block_to_def(file_id, block);
+    } else if hir_def::owner::is_for_declaration_scope(node) {
+        Some(OwnerKind::Block)
     } else if let Some(func) = ast::FunctionDeclaration::cast(node) {
         return sema.subroutine_to_def(file_id, func);
     } else if ast::CompilationUnit::cast(node).is_some() {

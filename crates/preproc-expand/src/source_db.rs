@@ -6,7 +6,7 @@ use base_db::{project::CompilationProfileId, source_db::SourceFileKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 use syntax::{
-    SyntaxTreeOptions,
+    SyntaxTreeBuffer,
     preproc::{SourceBufferOrigin, Trace},
 };
 use triomphe::Arc;
@@ -17,7 +17,7 @@ use utils::{
 };
 use vfs::{FileId, VfsPath};
 
-use crate::db::{PreprocDb, path_file_ids, syntax_tree_options_for_file};
+use crate::db::{PreprocDb, path_file_ids};
 
 mod context;
 mod queries;

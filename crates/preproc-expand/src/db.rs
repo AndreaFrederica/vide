@@ -62,7 +62,31 @@ pub struct CompilationDiagnostic {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCompilationUnit {
     pub syntax_tree: SyntaxTree,
-    pub preprocessor_trace: Option<Arc<Trace>>,
+    preprocessor: Option<Arc<UnitPreprocessor>>,
+}
+
+/// A projected file and its siblings share the original compilation tree.
+/// Only macro expansion queries need its complete emitted token stream.
+#[derive(Debug, PartialEq, Eq)]
+struct UnitPreprocessor {
+    root: SyntaxTree,
+    directives: Trace,
+}
+
+impl UnitPreprocessor {
+    fn new(root: &SyntaxTree) -> Arc<Self> {
+        Arc::new(Self { root: root.clone(), directives: root.preprocessor_directives() })
+    }
+}
+
+impl ParsedCompilationUnit {
+    pub fn preprocessor_trace(&self) -> Option<std::sync::Arc<Trace>> {
+        self.preprocessor.as_ref().map(|source| source.root.preprocessor_trace())
+    }
+
+    pub(crate) fn preprocessor_directives(&self) -> Option<&Trace> {
+        self.preprocessor.as_ref().map(|source| &source.directives)
+    }
 }
 
 pub type ParsedProfileUnits = Arc<[(FileId, ParsedCompilationUnit, SyntaxTreeBufferIds)]>;
@@ -71,6 +95,19 @@ pub type ParsedProfileUnits = Arc<[(FileId, ParsedCompilationUnit, SyntaxTreeBuf
 pub struct ParsedProfile {
     pub units: ParsedProfileUnits,
     grouped_trees: Vec<(FileId, SyntaxTree)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceCompilationFiles {
+    pub files: Vec<FileId>,
+    pub issues: Vec<String>,
+}
+
+fn missing_trace_sources(plan: &CompilationPlan) -> std::collections::BTreeSet<String> {
+    plan.missing_ordered_sources
+        .iter()
+        .map(|path| format!("Missing ordered source {path}"))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +122,9 @@ fn source_file_identity(db: &dyn SourceRootDb, file_id: FileId) -> SourceFileIde
     SourceFileIdentity { name, path }
 }
 
-pub(crate) fn path_file_ids(db: &dyn SourceRootDb) -> PathIdentityIndex<FileId> {
+// Every root in a compilation resolves its include paths against the same VFS.
+#[salsa::tracked(returns(clone), no_eq)]
+pub(crate) fn path_file_ids(db: &dyn SourceRootDb) -> Arc<PathIdentityIndex<FileId>> {
     let mut index = PathIdentityIndex::default();
     for file_id in db.files().iter().copied() {
         if db.file_is_project_ignored(file_id) {
@@ -94,7 +133,7 @@ pub(crate) fn path_file_ids(db: &dyn SourceRootDb) -> PathIdentityIndex<FileId> 
         let path = compilation_plan::source_buffer_path(db, file_id);
         index.insert_path(&path, file_id);
     }
-    index
+    Arc::new(index)
 }
 
 fn insert_buffer_file_ids(
@@ -219,24 +258,24 @@ fn parsed_compilation_unit(db: &dyn PreprocDb, key: PreprocFileQueryKey) -> Pars
                 include_buffer_count
             )
             .entered();
-            let parsed = SyntaxTree::from_file_in_memory_with_options_and_trace(
+            let syntax_tree = SyntaxTree::from_file_in_memory_with_options(
                 &text,
                 &identity.name,
                 &identity.path,
                 &options,
             );
             ParsedCompilationUnit {
-                syntax_tree: parsed.tree,
-                preprocessor_trace: Some(Arc::new(parsed.preprocessor_trace)),
+                preprocessor: Some(UnitPreprocessor::new(&syntax_tree)),
+                syntax_tree,
             }
         }
         SourceFileKind::LibraryMap => ParsedCompilationUnit {
             syntax_tree: SyntaxTree::from_library_map_text(&text, &identity.name, &identity.path),
-            preprocessor_trace: None,
+            preprocessor: None,
         },
         SourceFileKind::ProjectManifest => ParsedCompilationUnit {
             syntax_tree: SyntaxTree::from_text("", "", ""),
-            preprocessor_trace: None,
+            preprocessor: None,
         },
     }
 }
@@ -290,15 +329,15 @@ fn parsed_profile(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> Arc<Parsed
             let sources =
                 group.iter().map(|&file| source_file_identity(db, file).path).collect::<Vec<_>>();
             let tree = session.parse_grouped_sources(sources.clone(), &options);
-            let buffers = tree.buffer_ids();
-            let trace = Arc::new(tree.preprocessor_trace());
+            let preprocessor = UnitPreprocessor::new(&tree);
+            let buffers = preprocessor.directives.buffer_ids();
             for (&file_id, path) in group.iter().zip(sources) {
                 let projected = Compilation::project_source_file(&tree, &path);
                 units.push((
                     file_id,
                     ParsedCompilationUnit {
                         syntax_tree: projected,
-                        preprocessor_trace: Some(trace.clone()),
+                        preprocessor: Some(preprocessor.clone()),
                     },
                     buffers.clone(),
                 ));
@@ -312,8 +351,8 @@ fn parsed_profile(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> Arc<Parsed
             continue;
         }
         let identity = source_file_identity(db, file_id);
-        let (syntax_tree, preprocessor_trace) = match db.file_kind(file_id) {
-            SourceFileKind::SystemVerilog => {
+        let (syntax_tree, preprocessor) = match db.file_kind(file_id) {
+            SourceFileKind::SystemVerilog | SourceFileKind::IncludeHeader => {
                 let options =
                     syntax_tree_options_for_profile(&db.compilation_context_for_file(file_id));
                 let syntax_tree = session.parse_syntax_tree_from_buffer(
@@ -322,8 +361,8 @@ fn parsed_profile(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> Arc<Parsed
                     &options,
                     index >= plan.primary_roots().len(),
                 );
-                let preprocessor_trace = Some(Arc::new(syntax_tree.preprocessor_trace()));
-                (syntax_tree, preprocessor_trace)
+                let preprocessor = UnitPreprocessor::new(&syntax_tree);
+                (syntax_tree, Some(preprocessor))
             }
             SourceFileKind::LibraryMap => {
                 let options = syntax_tree_options_for_library_map();
@@ -336,11 +375,14 @@ fn parsed_profile(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> Arc<Parsed
                     None,
                 )
             }
-            SourceFileKind::IncludeHeader | SourceFileKind::ProjectManifest => {
+            SourceFileKind::ProjectManifest => {
                 panic!("non-compilation unit {file_id:?} appeared in profile roots")
             }
         };
-        let buffer_ids = syntax_tree.buffer_ids();
+        let buffer_ids = match &preprocessor {
+            Some(source) => source.directives.buffer_ids(),
+            None => syntax_tree.buffer_ids(),
+        };
         tracing::debug!(
             ?profile_id,
             ?file_id,
@@ -348,11 +390,7 @@ fn parsed_profile(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> Arc<Parsed
             parse_mode = "authoritative",
             "profile root syntax tree parsed"
         );
-        units.push((
-            file_id,
-            ParsedCompilationUnit { syntax_tree, preprocessor_trace },
-            buffer_ids,
-        ));
+        units.push((file_id, ParsedCompilationUnit { syntax_tree, preprocessor }, buffer_ids));
     }
 
     tracing::debug!(
@@ -478,11 +516,18 @@ fn parse_diagnostics(db: &dyn PreprocDb, file_id: FileId) -> Arc<[SyntaxDiagnost
 pub trait PreprocDb: SourceRootDb {}
 
 impl dyn PreprocDb + '_ {
-    pub fn compilation_plan_for_root(&self, source_root_id: SourceRootId) -> Arc<CompilationPlan> {
+    pub fn shared_plan_profile(
+        &self,
+        source_root_id: SourceRootId,
+    ) -> Option<CompilationProfileId> {
         let config = self.project_config();
-        if let Some(profile_id) = config.profile_for_root(source_root_id)
-            && config.profile(profile_id).is_some_and(|profile| !profile.source_roots.is_empty())
-        {
+        config.profile_for_root(source_root_id).filter(|&profile_id| {
+            config.profile(profile_id).is_some_and(|profile| !profile.source_roots.is_empty())
+        })
+    }
+
+    pub fn compilation_plan_for_root(&self, source_root_id: SourceRootId) -> Arc<CompilationPlan> {
+        if let Some(profile_id) = self.shared_plan_profile(source_root_id) {
             return self.compilation_plan_for_profile(Some(profile_id));
         }
         Arc::new(CompilationPlan::for_source_root(self, source_root_id))
@@ -499,7 +544,7 @@ impl dyn PreprocDb + '_ {
         &self,
         profile_id: Option<CompilationProfileId>,
     ) -> Arc<CompilationContext> {
-        compilation_context(self, profile_id)
+        compilation_context(self, PreprocProfileQueryKey::new(self, profile_id))
     }
 
     pub fn compilation_context_for_file(&self, file_id: FileId) -> Arc<CompilationContext> {
@@ -510,15 +555,37 @@ impl dyn PreprocDb + '_ {
         &self,
         file: FileId,
         plan: &CompilationPlan,
-    ) -> (Vec<FileId>, bool) {
-        if plan.compilation_units.is_none() {
-            return (
-                plan.all_file_ids(),
-                plan.include_scan_issues.is_empty() && plan.missing_ordered_sources.is_empty(),
-            );
-        }
+    ) -> TraceCompilationFiles {
         let profile = self.file_compilation_profile(file);
+        if plan.compilation_units.is_none()
+            && self
+                .project_config()
+                .explicit_inputs(profile)
+                .is_none_or(|inputs| inputs.sources.is_none())
+        {
+            let mut issues = missing_trace_sources(plan);
+            for issue in &plan.include_scan_issues {
+                let path = compilation_plan::source_buffer_path(self, issue.file_id);
+                let message = match &issue.reason {
+                    compilation_plan::IncludeScanIssueReason::UnresolvedInclude(name) => {
+                        format!("Unresolved include {name} in {path}")
+                    }
+                    compilation_plan::IncludeScanIssueReason::Model(_) => {
+                        format!("Include scan failed in {path}")
+                    }
+                };
+                issues.insert(message);
+            }
+            return TraceCompilationFiles {
+                files: plan.all_file_ids(),
+                issues: issues.into_iter().collect(),
+            };
+        }
         trace_compilation_files(self, PreprocProfileQueryKey::new(self, profile))
+    }
+
+    pub fn indexed_source_files(&self) -> Arc<[FileId]> {
+        indexed_source_files(self)
     }
 
     pub(crate) fn preprocess_for_source_file(&self, file_id: FileId) -> PreprocessConfig {
@@ -548,7 +615,7 @@ impl dyn PreprocDb + '_ {
         &self,
         profile_id: Option<CompilationProfileId>,
     ) -> Arc<Vec<SyntaxTreeBuffer>> {
-        include_buffers_for_profile(self, profile_id)
+        include_buffers_for_profile(self, PreprocProfileQueryKey::new(self, profile_id))
     }
 
     pub fn source_preproc_model(
@@ -575,7 +642,10 @@ impl dyn PreprocDb + '_ {
         &self,
         profile_id: Option<CompilationProfileId>,
     ) -> Arc<SourcePreprocContextIndex> {
-        source_preproc_context_index_for_profile(self, profile_id)
+        source_preproc_context_index_for_profile(
+            self,
+            PreprocProfileQueryKey::new(self, profile_id),
+        )
     }
 
     pub fn source_preproc_contexts_for_file(
@@ -665,6 +735,29 @@ fn parse(db: &dyn PreprocDb, file_id: HirFileId) -> SyntaxTree {
     }
 }
 
+/// Ordered profiles already expand headers in their compilation units.
+/// Indexing every include directory as a second independent compilation
+/// would introduce duplicate classes and references from inactive branches.
+#[salsa::tracked(returns(clone))]
+fn indexed_source_files(db: &dyn PreprocDb) -> Arc<[FileId]> {
+    let config = db.project_config();
+    let mut profiles = FxHashSet::default();
+    let mut sources = Vec::new();
+    for file in db.files() {
+        let profile = db.file_compilation_profile(file);
+        if config.explicit_inputs(profile).is_some_and(|inputs| inputs.sources.is_some()) {
+            if profiles.insert(profile) {
+                sources.extend_from_slice(&db.compilation_plan_for_profile(profile).roots);
+            }
+        } else if !db.file_is_project_ignored(file) {
+            sources.push(file);
+        }
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    sources.into()
+}
+
 #[salsa::tracked(lru = 32, returns(clone))]
 fn compilation_plan_for_profile(
     db: &dyn PreprocDb,
@@ -674,10 +767,11 @@ fn compilation_plan_for_profile(
     Arc::new(CompilationPlan::for_profile(db, profile_id))
 }
 
-fn compilation_context(
-    db: &dyn PreprocDb,
-    profile_id: Option<CompilationProfileId>,
-) -> Arc<CompilationContext> {
+// Computing the library map and ordered root list scans the whole profile.
+// Keep the shared result when applying per-compilation-unit options.
+#[salsa::tracked(lru = 128, returns(clone))]
+fn compilation_context(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> Arc<CompilationContext> {
+    let profile_id = key.profile_id(db);
     let plan = db.compilation_plan_for_profile(profile_id);
     let library_maps = plan
         .roots
@@ -716,7 +810,10 @@ fn compilation_context_for_file(db: &dyn PreprocDb, file_id: FileId) -> Arc<Comp
 }
 
 #[salsa::tracked(lru = 128, returns(clone))]
-fn trace_compilation_files(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> (Vec<FileId>, bool) {
+fn trace_compilation_files(
+    db: &dyn PreprocDb,
+    key: PreprocProfileQueryKey,
+) -> TraceCompilationFiles {
     let profile = key.profile_id(db);
     let plan = db.compilation_plan_for_profile(profile);
     let parsed = db.parsed_profile(profile);
@@ -724,12 +821,12 @@ fn trace_compilation_files(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> (
     let groups =
         parsed.grouped_trees.iter().map(|(file, tree)| (*file, tree)).collect::<FxHashMap<_, _>>();
     let mut files = plan.roots.clone();
-    let mut complete = plan.missing_ordered_sources.is_empty();
+    let mut issues = missing_trace_sources(&plan);
     for (file, unit, _) in parsed.units.iter() {
         if plan.preprocessor_root(*file) != *file {
             continue;
         }
-        let Some(trace) = &unit.preprocessor_trace else {
+        let Some(trace) = unit.preprocessor_directives() else {
             continue;
         };
         let includes = trace
@@ -743,22 +840,25 @@ fn trace_compilation_files(db: &dyn PreprocDb, key: PreprocProfileQueryKey) -> (
             if let Some(included) = file_ids.get(&buffer.path) {
                 files.push(included);
             } else {
-                complete = false;
+                issues.insert(format!("Included file outside the index {}", buffer.path));
             }
         }
         let tree = groups.get(file).copied().unwrap_or(&unit.syntax_tree);
-        if tree.diagnostics(&[]).iter().any(|diagnostic| {
-            matches!(
+        for diagnostic in tree.diagnostics(&[]) {
+            if matches!(
                 diagnostic.name.as_str(),
                 "CouldNotOpenIncludeFile" | "ExpectedIncludeFileName"
-            )
-        }) {
-            complete = false;
+            ) {
+                let path = diagnostic
+                    .file_name
+                    .unwrap_or_else(|| compilation_plan::source_buffer_path(db, *file).to_string());
+                issues.insert(format!("{} in {path}", diagnostic.message));
+            }
         }
     }
     files.sort_unstable_by_key(|file| file.index());
     files.dedup();
-    (files, complete)
+    TraceCompilationFiles { files, issues: issues.into_iter().collect() }
 }
 
 fn compilation_profile_diagnostics(
@@ -913,11 +1013,12 @@ fn compilation_diagnostics_from_compilation(
     Arc::from(diagnostics)
 }
 
+#[salsa::tracked(lru = 32, returns(clone))]
 fn include_buffers_for_profile(
     db: &dyn PreprocDb,
-    profile_id: Option<CompilationProfileId>,
+    key: PreprocProfileQueryKey,
 ) -> Arc<Vec<SyntaxTreeBuffer>> {
-    let plan = db.compilation_plan_for_profile(profile_id);
+    let plan = db.compilation_plan_for_profile(key.profile_id(db));
     Arc::new(compilation_plan::include_buffers_for_plan(db, &plan))
 }
 
@@ -1190,12 +1291,132 @@ mod tests {
             .iter()
             .find(|(file_id, _, _)| *file_id == TOP)
             .expect("top root should be in the profile");
-        let trace = top.1.preprocessor_trace.as_ref().expect("top root should have a trace");
+        let trace = top.1.preprocessor_directives().expect("top root should have directives");
+        assert!(trace.emitted_tokens.is_empty());
+        assert_eq!(trace.buffer_ids(), top.2);
+        assert_eq!(trace, &top.1.preprocessor_trace().unwrap().clone_directives());
 
         assert!(trace.source_buffers.iter().any(|buffer| {
             abs_path("rtl/included.sv") == buffer.path
                 && buffer.text.as_deref() == Some("module included; endmodule\n")
         }));
+    }
+
+    #[test]
+    fn shared_profile_trace_tracks_included_text_and_file_set_changes() {
+        let mut db = db_with_macro_included_root();
+        let profile = db.parsed_profile(None);
+        let top = profile.units.iter().find(|(file, _, _)| *file == TOP).unwrap();
+        let trace = top.1.preprocessor_trace().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&trace, &top.1.syntax_tree.preprocessor_trace()));
+        let path = abs_path("rtl/included.sv");
+        assert_eq!(path_file_ids(&db).get_path(&path), Some(INCLUDED));
+
+        let replacement = "module replaced; endmodule\n";
+        db.set_file_text_with_durability(INCLUDED, Arc::from(replacement), Durability::LOW);
+        let updated = db.parsed_profile(None);
+        let top = updated.units.iter().find(|(file, _, _)| *file == TOP).unwrap();
+        let updated_trace = top.1.preprocessor_trace().unwrap();
+        assert!(updated_trace.source_buffers.iter().any(|buffer| {
+            buffer.path == path.as_str() && buffer.text.as_deref() == Some(replacement)
+        }));
+        assert!(!std::sync::Arc::ptr_eq(&trace, &updated_trace));
+
+        db.set_files_with_durability([TOP].into_iter().collect(), Durability::HIGH);
+        assert_eq!(path_file_ids(&db).get_path(&path), None);
+    }
+
+    #[test]
+    fn grouped_files_share_macro_origins_from_the_whole_compilation_unit() {
+        use base_db::project::ExplicitCompilationInputs;
+
+        let mut db = db_with_macro_included_root();
+        let sources = vec![abs_path("rtl/top.v"), abs_path("rtl/included.sv")];
+        let config = ProjectConfig::new(
+            vec![Some(CompilationProfileId(0))],
+            vec![CompilationProfile {
+                source_roots: vec![ROOT],
+                top_modules: vec![],
+                preprocess: PreprocessConfig::default(),
+            }],
+        )
+        .with_explicit_inputs(vec![ExplicitCompilationInputs {
+            sources: Some(sources.clone()),
+            compilation_units: Some(vec![sources]),
+            ..ExplicitCompilationInputs::default()
+        }]);
+        db.set_project_config_with_durability(Arc::new(config), Durability::LOW);
+        db.set_file_text_with_durability(
+            TOP,
+            Arc::from("`define PORT_NAME grant_i\nmodule top; endmodule\n"),
+            Durability::LOW,
+        );
+        db.set_file_text_with_durability(
+            INCLUDED,
+            Arc::from("module child(input wire `PORT_NAME); endmodule\n"),
+            Durability::LOW,
+        );
+        let top = db.parsed_compilation_unit(TOP);
+        let child = db.parsed_compilation_unit(INCLUDED);
+        assert_ne!(top.syntax_tree, child.syntax_tree);
+        let directives = child.preprocessor_directives().unwrap();
+        assert!(directives.emitted_tokens.is_empty());
+        let trace = child.preprocessor_trace().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&trace, &top.preprocessor_trace().unwrap()));
+        assert_eq!(directives, &trace.clone_directives());
+        assert!(trace.emitted_tokens.iter().any(|token| token.raw_text == "grant_i"));
+    }
+
+    #[test]
+    fn ordered_trace_indexes_roots_and_reports_only_active_include_dependencies() {
+        use base_db::project::ExplicitCompilationInputs;
+
+        let mut db = db_with_macro_included_root();
+        db.set_file_kind_with_durability(INCLUDED, SourceFileKind::IncludeHeader, Durability::LOW);
+        let config = ProjectConfig::new(
+            vec![Some(CompilationProfileId(0))],
+            vec![CompilationProfile {
+                source_roots: vec![ROOT],
+                top_modules: vec![],
+                preprocess: PreprocessConfig {
+                    include_dirs: vec![abs_path("rtl")],
+                    ..PreprocessConfig::default()
+                },
+            }],
+        );
+        let ordered = |paths| {
+            Arc::new(config.clone().with_explicit_inputs(vec![ExplicitCompilationInputs {
+                sources: Some(paths),
+                ..ExplicitCompilationInputs::default()
+            }]))
+        };
+        db.set_project_config_with_durability(
+            ordered(vec![abs_path("rtl/top.v")]),
+            Durability::LOW,
+        );
+        assert_eq!(db.indexed_source_files().as_ref(), &[TOP]);
+        let plan = db.compilation_plan_for_root(ROOT);
+        let inputs = db.trace_compilation_files(TOP, &plan);
+        assert_eq!(inputs.files, vec![TOP, INCLUDED]);
+        assert!(inputs.issues.is_empty(), "{:?}", inputs.issues);
+
+        db.set_file_text_with_durability(
+            TOP,
+            Arc::from("`include \"absent.svh\"\nmodule top; endmodule\n"),
+            Durability::LOW,
+        );
+        let inputs = db.trace_compilation_files(TOP, &db.compilation_plan_for_root(ROOT));
+        assert_eq!(inputs.files, vec![TOP]);
+        assert!(inputs.issues.iter().any(|message| message.contains("absent.svh")));
+
+        db.set_project_config_with_durability(
+            ordered(vec![abs_path("rtl/included.sv"), abs_path("rtl/top.v")]),
+            Durability::LOW,
+        );
+        let plan = db.compilation_plan_for_root(ROOT);
+        assert_eq!(plan.roots, vec![INCLUDED, TOP]);
+        assert_eq!(db.indexed_source_files().as_ref(), &[TOP, INCLUDED]);
+        assert_eq!(db.trace_compilation_files(TOP, &plan).files, vec![TOP, INCLUDED]);
     }
 
     #[test]
@@ -1283,7 +1504,10 @@ mod tests {
         assert!(db.parse_diagnostics(MANIFEST).is_empty());
 
         let plan = db.compilation_plan_for_root(ROOT);
-        assert!(Arc::ptr_eq(&plan, &db.compilation_plan_for_profile(Some(CompilationProfileId(0)))));
+        assert!(Arc::ptr_eq(
+            &plan,
+            &db.compilation_plan_for_profile(Some(CompilationProfileId(0)))
+        ));
         assert_eq!(plan.roots, vec![TOP]);
         assert!(!plan.include_only.contains(&MANIFEST));
 
@@ -1322,7 +1546,8 @@ mod tests {
         let options = SyntaxTreeOptions::default();
         let preprocess = PreprocessConfig::default();
         let source_map =
-            source_preproc_file_ids(&db, TOP, None, &trace, &options, &preprocess).unwrap();
+            source_preproc_file_ids(&db, TOP, None, &trace, &options.include_buffers, &preprocess)
+                .unwrap();
 
         assert_eq!(
             source_map.get(PreprocSourceId::from(2)),
@@ -1381,7 +1606,8 @@ mod tests {
             PreprocessConfig::with_predefine_strings(["FIRST=1", "SECOND"], Vec::new());
 
         let source_map =
-            source_preproc_file_ids(&db, TOP, None, &trace, &options, &preprocess).unwrap();
+            source_preproc_file_ids(&db, TOP, None, &trace, &options.include_buffers, &preprocess)
+                .unwrap();
         let first = PreprocSourceId::from(9);
         let second = PreprocSourceId::from(2);
         let extra = PreprocSourceId::from(4);
@@ -1487,7 +1713,8 @@ mod tests {
         };
 
         let source_map =
-            source_preproc_file_ids(&db, TOP, None, &trace, &options, &preprocess).unwrap();
+            source_preproc_file_ids(&db, TOP, None, &trace, &options.include_buffers, &preprocess)
+                .unwrap();
         let first = PreprocSourceId::from(2);
         let second = PreprocSourceId::from(3);
 
@@ -1550,7 +1777,8 @@ mod tests {
         let preprocess = PreprocessConfig::with_predefine_strings(["FIRST=1"], Vec::new());
 
         let source_map =
-            source_preproc_file_ids(&db, TOP, None, &trace, &options, &preprocess).unwrap();
+            source_preproc_file_ids(&db, TOP, None, &trace, &options.include_buffers, &preprocess)
+                .unwrap();
         let source = PreprocSourceId::from(2);
 
         assert_eq!(
@@ -1609,7 +1837,8 @@ mod tests {
         };
 
         let source_map =
-            source_preproc_file_ids(&db, TOP, None, &trace, &options, &preprocess).unwrap();
+            source_preproc_file_ids(&db, TOP, None, &trace, &options.include_buffers, &preprocess)
+                .unwrap();
         let source = PreprocSourceId::from(2);
 
         assert_eq!(
@@ -1658,7 +1887,7 @@ mod tests {
             TOP,
             Some(CompilationProfileId(7)),
             &trace,
-            &options,
+            &options.include_buffers,
             &preprocess,
         )
         .unwrap();

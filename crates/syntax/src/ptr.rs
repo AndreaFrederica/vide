@@ -33,7 +33,12 @@ impl Ord for SyntaxNodePtr {
 impl SyntaxNodePtr {
     #[inline]
     pub fn from_node(node: SyntaxNode) -> SyntaxNodePtr {
-        SyntaxNodePtr { kind: node.kind(), range: node.text_range().unwrap() }
+        Self::try_from_node(node).expect("node has no display range in the root buffer")
+    }
+
+    #[inline]
+    pub fn try_from_node(node: SyntaxNode) -> Option<SyntaxNodePtr> {
+        Some(Self { kind: node.kind(), range: node.text_range()? })
     }
 
     #[inline]

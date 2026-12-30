@@ -19,11 +19,29 @@ pub struct ModportPort {
     pub kind: ModportPortKind,
 }
 
+/// Parameterized selects need the actual interface instance. A missing
+/// elaborated range must never be interpreted as a whole-member access.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+pub enum ModportSelection {
+    Whole,
+    Fixed([i32; 2]),
+    Elaborated,
+}
+
+impl ModportSelection {
+    pub fn fixed(self) -> Option<[i32; 2]> {
+        match self {
+            Self::Fixed(range) => Some(range),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum ModportPortKind {
     Simple { dir: PortDirection },
-    Explicit { dir: PortDirection, target: Option<Ident>, range: Option<[i32; 2]> },
-    Concatenated { dir: PortDirection, parts: Vec<(Ident, Option<[i32; 2]>)> },
+    Explicit { dir: PortDirection, target: Option<Ident>, range: ModportSelection },
+    Concatenated { dir: PortDirection, parts: Vec<(Ident, ModportSelection)> },
     Subroutine { dir: PortDirection },
     Clocking,
 }
@@ -123,13 +141,13 @@ fn lower_explicit_port(dir: PortDirection, expression: Option<ast::Expression<'_
     }
     match expression.and_then(operand) {
         Some((target, range)) => ModportPortKind::Explicit { dir, target: Some(target), range },
-        None => ModportPortKind::Explicit { dir, target: None, range: None },
+        None => ModportPortKind::Explicit { dir, target: None, range: ModportSelection::Whole },
     }
 }
 
 fn collect_concat(
     expression: ast::Expression<'_>,
-    parts: &mut Vec<(Ident, Option<[i32; 2]>)>,
+    parts: &mut Vec<(Ident, ModportSelection)>,
     depth: usize,
 ) -> Option<()> {
     use ast::{Expression, PrimaryExpression};
@@ -148,32 +166,32 @@ fn collect_concat(
     Some(())
 }
 
-fn operand(expression: ast::Expression<'_>) -> Option<(Ident, Option<[i32; 2]>)> {
+fn operand(expression: ast::Expression<'_>) -> Option<(Ident, ModportSelection)> {
     match expression {
         ast::Expression::Name(ast::Name::IdentifierName(name)) => {
-            Some((lower_ident_opt(name.identifier())?, None))
+            Some((lower_ident_opt(name.identifier())?, ModportSelection::Whole))
         }
         ast::Expression::Name(ast::Name::IdentifierSelectName(name)) => {
-            Some((lower_ident_opt(name.identifier())?, Some(fixed_selection(name)?)))
+            Some((lower_ident_opt(name.identifier())?, member_selection(name)?))
         }
         _ => None,
     }
 }
 
-fn fixed_selection(name: ast::IdentifierSelectName<'_>) -> Option<[i32; 2]> {
+fn member_selection(name: ast::IdentifierSelectName<'_>) -> Option<ModportSelection> {
     let mut selectors = name.selectors().children();
     let selection = selectors.next()?.selector()?;
     if selectors.next().is_some() {
         return None;
     }
     let range = match selection {
-        ast::Selector::BitSelect(bit) => [decimal_index(bit.expr())?; 2],
+        ast::Selector::BitSelect(bit) => decimal_index(bit.expr()).map(|index| [index; 2]),
         ast::Selector::RangeSelect(range @ ast::RangeSelect::SimpleRangeSelect(_)) => {
-            [decimal_index(range.left())?, decimal_index(range.right())?]
+            decimal_index(range.left()).zip(decimal_index(range.right())).map(|(l, r)| [l, r])
         }
-        _ => return None,
+        ast::Selector::RangeSelect(_) => None,
     };
-    Some(range)
+    Some(range.map_or(ModportSelection::Elaborated, ModportSelection::Fixed))
 }
 
 fn decimal_index(expression: ast::Expression<'_>) -> Option<i32> {

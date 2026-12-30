@@ -20,6 +20,19 @@ use crate::{
     value::{Bit, SVInt, TimeUnit},
 };
 
+impl ffi::RawSyntaxRange {
+    fn into_range(self) -> Option<SourceRange> {
+        self.valid.then(|| {
+            SourceRange::from_parts(
+                self.start_buffer_id,
+                self.start_offset,
+                self.end_buffer_id,
+                self.end_offset,
+            )
+        })
+    }
+}
+
 /// An untyped Slang syntax node.
 /// Downcast this into an `ast::AstNode` to use generated typed accessors.
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +69,11 @@ impl<'a> SyntaxNode<'a> {
         SyntaxKind::from_raw(unsafe { ffi::syntax_node_kind(self.raw.as_ptr()) })
     }
 
+    /// The root of the immutable parse that owns this node.
+    pub fn tree_root(self) -> SyntaxNode<'a> {
+        self.tree.root()
+    }
+
     /// The source buffer that owns this syntax tree's user-visible offsets.
     ///
     /// An include-expanded tree's structural range can begin in an emitted
@@ -66,61 +84,18 @@ impl<'a> SyntaxNode<'a> {
     }
 
     pub fn range(self) -> Option<SourceRange> {
-        let valid = unsafe { ffi::syntax_node_range_valid(self.raw.as_ptr()) };
-        if !valid {
-            return None;
-        }
-
-        Some(SourceRange::from_parts(
-            unsafe { ffi::syntax_node_range_start_buffer_id(self.raw.as_ptr()) },
-            unsafe { ffi::syntax_node_range_start_offset(self.raw.as_ptr()) },
-            unsafe { ffi::syntax_node_range_end_buffer_id(self.raw.as_ptr()) },
-            unsafe { ffi::syntax_node_range_end_offset(self.raw.as_ptr()) },
-        ))
+        unsafe { ffi::syntax_node_range(self.raw.as_ptr()) }.into_range()
     }
 
     pub fn range_with_context(self, context: SyntaxNode<'a>) -> Option<SourceRange> {
-        let valid = unsafe {
-            ffi::syntax_node_range_with_context_valid(
+        unsafe {
+            ffi::syntax_node_range_with_context(
                 self.raw.as_ptr(),
                 context.raw.as_ptr(),
                 context.tree.raw.as_ref().expect("syntax tree pointer is null"),
             )
-        };
-        if !valid {
-            return None;
         }
-
-        Some(SourceRange::from_parts(
-            unsafe {
-                ffi::syntax_node_range_with_context_start_buffer_id(
-                    self.raw.as_ptr(),
-                    context.raw.as_ptr(),
-                    context.tree.raw.as_ref().expect("syntax tree pointer is null"),
-                )
-            },
-            unsafe {
-                ffi::syntax_node_range_with_context_start_offset(
-                    self.raw.as_ptr(),
-                    context.raw.as_ptr(),
-                    context.tree.raw.as_ref().expect("syntax tree pointer is null"),
-                )
-            },
-            unsafe {
-                ffi::syntax_node_range_with_context_end_buffer_id(
-                    self.raw.as_ptr(),
-                    context.raw.as_ptr(),
-                    context.tree.raw.as_ref().expect("syntax tree pointer is null"),
-                )
-            },
-            unsafe {
-                ffi::syntax_node_range_with_context_end_offset(
-                    self.raw.as_ptr(),
-                    context.raw.as_ptr(),
-                    context.tree.raw.as_ref().expect("syntax tree pointer is null"),
-                )
-            },
-        ))
+        .into_range()
     }
 
     pub fn parent(self) -> Option<SyntaxNode<'a>> {
@@ -258,61 +233,18 @@ impl<'a> SyntaxToken<'a> {
     }
 
     pub fn range(self) -> Option<SourceRange> {
-        let valid = unsafe { ffi::syntax_token_range_valid(self.raw.as_ptr()) };
-        if !valid {
-            return None;
-        }
-
-        Some(SourceRange::from_parts(
-            unsafe { ffi::syntax_token_range_start_buffer_id(self.raw.as_ptr()) },
-            unsafe { ffi::syntax_token_range_start_offset(self.raw.as_ptr()) },
-            unsafe { ffi::syntax_token_range_end_buffer_id(self.raw.as_ptr()) },
-            unsafe { ffi::syntax_token_range_end_offset(self.raw.as_ptr()) },
-        ))
+        unsafe { ffi::syntax_token_range(self.raw.as_ptr()) }.into_range()
     }
 
     pub fn range_with_context(self, context: SyntaxNode<'a>) -> Option<SourceRange> {
-        let valid = unsafe {
-            ffi::syntax_token_range_with_context_valid(
+        unsafe {
+            ffi::syntax_token_range_with_context(
                 self.raw.as_ptr(),
                 context.raw.as_ptr(),
                 context.tree.raw.as_ref().expect("syntax tree pointer is null"),
             )
-        };
-        if !valid {
-            return None;
         }
-
-        Some(SourceRange::from_parts(
-            unsafe {
-                ffi::syntax_token_range_with_context_start_buffer_id(
-                    self.raw.as_ptr(),
-                    context.raw.as_ptr(),
-                    context.tree.raw.as_ref().expect("syntax tree pointer is null"),
-                )
-            },
-            unsafe {
-                ffi::syntax_token_range_with_context_start_offset(
-                    self.raw.as_ptr(),
-                    context.raw.as_ptr(),
-                    context.tree.raw.as_ref().expect("syntax tree pointer is null"),
-                )
-            },
-            unsafe {
-                ffi::syntax_token_range_with_context_end_buffer_id(
-                    self.raw.as_ptr(),
-                    context.raw.as_ptr(),
-                    context.tree.raw.as_ref().expect("syntax tree pointer is null"),
-                )
-            },
-            unsafe {
-                ffi::syntax_token_range_with_context_end_offset(
-                    self.raw.as_ptr(),
-                    context.raw.as_ptr(),
-                    context.tree.raw.as_ref().expect("syntax tree pointer is null"),
-                )
-            },
-        ))
+        .into_range()
     }
 
     pub fn value_text(self) -> String {

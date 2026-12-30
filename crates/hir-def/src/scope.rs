@@ -46,7 +46,7 @@ pub fn scope_for(db: &dyn HirDefDb, owner: OwnerId) -> Arc<ScopeData> {
 #[salsa::tracked(lru = 128, returns(clone))]
 pub fn unit_scope(db: &dyn HirDefDb) -> Arc<ScopeData> {
     let mut unit = ScopeData::default();
-    for file_id in db.files().iter() {
+    for file_id in db.indexed_source_files().iter() {
         let file_id = HirFileId::File(*file_id);
         let file_owner =
             db.owner_table(file_id).file_owner().expect("owner table must contain file owner");

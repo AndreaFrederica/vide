@@ -4,7 +4,7 @@ use std::fmt;
 use utils::paths::{AbsPath, AbsPathBuf};
 
 /// Extensions for recursive directory loads (SystemVerilog sources).
-pub const SOURCE_FILE_EXTENSIONS: &[&str] = &["v", "sv", "vh", "svh", "svi", "map"];
+pub const SOURCE_FILE_EXTENSIONS: &[&str] = &["v", "sv", "vh", "svh", "svi", "svp", "map"];
 
 /// A set of files on the file system.
 #[derive(Debug, Clone)]

@@ -1,10 +1,11 @@
 use hir_def::{
     Ident,
+    aggregate::{EnumId, StructId, StructKind},
     container::OwnerRef,
     def_id::DefId,
     expr::{
         Expr, ExprId, UnaryOp,
-        data_ty::{BuiltinDataTy, BuiltinDataTyId, Dimension, TypePathRecovery},
+        data_ty::{BuiltinDataTy, BuiltinDataTyId, DataTy, Dimension, IntKind, TypePathRecovery, VecKind},
     },
     literal::Literal,
     module::ModuleKind,
@@ -17,7 +18,7 @@ use syntax::SyntaxKind;
 use triomphe::Arc;
 
 use crate::{
-    compatibility::{compatibility, is_typed_value, packed_bit_width},
+    compatibility::{compatibility, is_typed_value, packed_bit_width, packed_bit_width_using},
     db::TyDb,
     display::{HirDisplay, HirDisplayError},
     infer::normalize_data_ty,
@@ -154,6 +155,20 @@ impl<'db> TypeSystem<'db> {
         }
     }
 
+    /// Keep the defining owner so parameters in a typedef or port resolve in
+    /// the scope of the declaration, even when the query is in another scope.
+    pub fn single_packed_bounds(&self, def: DefId) -> Option<[OwnerRef<ExprId>; 2]> {
+        let (id, owner) = self.packed_vector_type_of_def(def)?;
+        let BuiltinDataTy::Vector { dimensions, .. } = id.get() else { return None };
+        let [Some(Dimension::Range(left, right))] = dimensions.as_ref() else { return None };
+        Some([OwnerRef::new(owner, *left), OwnerRef::new(owner, *right)])
+    }
+
+    pub fn packed_vector_is_two_state(&self, def: DefId) -> Option<bool> {
+        let (id, _) = self.packed_vector_type_of_def(def)?;
+        Some(matches!(id.get(), BuiltinDataTy::Vector { kind: VecKind::Bit, .. }))
+    }
+
     pub fn literal_packed_dimensions_of_def(&self, def: DefId) -> Option<Vec<[i32; 2]>> {
         let (id, container) = self.packed_vector_type_of_def(def)?;
         let BuiltinDataTy::Vector { dimensions, .. } = id.get() else { return None };
@@ -178,16 +193,145 @@ impl<'db> TypeSystem<'db> {
     }
 
     pub fn enum_member_packed_shape(&self, def: DefId) -> Option<(u64, bool)> {
+        self.enum_member_packed_shape_with(def, |_| None)
+    }
+
+    /// Identity of the declared enum, including through a package typedef.
+    pub fn enum_definition(&self, ty: &Type) -> Option<OwnerRef<EnumId>> {
+        let mut ty = ty.ty();
+        while let Ty::Alias { target, .. } = ty {
+            ty = target;
+        }
+        let Ty::Enum(def) = ty else { return None };
+        let DataTy::Enum(id) = def.data_type(self.db)? else { return None };
+        Some(id)
+    }
+
+    /// The array bound can depend on an instance override. The enum's
+    /// declared bit numbering survives even when the outer range is unknown.
+    pub fn packed_enum_array_with(
+        &self,
+        def: DefId,
+        mut bound: impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+    ) -> Option<(Option<[i32; 2]>, [i32; 2])> {
+        let decl = def.declaration_origin(self.db).as_decl(self.db)?;
+        if !decl.cont_id.data(self.db).declarator(decl.value).dimensions.is_empty() {
+            return None;
+        }
+        // A typedef of a packed enum array owns both the element name and
+        // the array bounds. Resolving those in the user module can silently
+        // pick an unrelated parameter with the same name.
+        let mut owner = decl.cont_id;
+        let mut declared = def.data_type(self.db)?;
+        if matches!(declared, DataTy::Named(_)) {
+            let inferred = self.type_of_def(def);
+            let mut ty = inferred.ty();
+            while let Ty::Alias { typedef, target } = ty {
+                owner = typedef.cont_id;
+                declared = owner.data(self.db).typedef(typedef.value).ty.clone()?;
+                ty = target;
+            }
+        }
+        let DataTy::PackedNamed(name, dimensions) = declared else { return None };
+        let &[Dimension::Range(left, right)] = dimensions.as_ref() else { return None };
+        let element = normalize_data_ty(self.db, owner, DataTy::Named(name));
+        let mut ty = &element.ty;
+        while let Ty::Alias { target, .. } = ty {
+            ty = target;
+        }
+        let Ty::Enum(enum_def) = ty else { return None };
+        let DataTy::Enum(id) = enum_def.data_type(self.db)? else { return None };
+        let data = id.cont_id.data(self.db);
+        let enumeration = data.enum_def(id.value);
+        if !enumeration.dimensions.is_empty() {
+            return None;
+        }
+        let DataTy::Builtin(base) = enumeration.base_ty.as_ref()? else { return None };
+        let BuiltinDataTy::Vector { dimensions, signing: false, .. } = base.get() else { return None };
+        let [Some(Dimension::Range(msb, lsb))] = dimensions.as_slice() else { return None };
+        let mut range = |owner, first, last| {
+            let a = i32::try_from(bound(OwnerRef::new(owner, first))?).ok()?;
+            let b = i32::try_from(bound(OwnerRef::new(owner, last))?).ok()?;
+            Some([a, b])
+        };
+        let inner = range(id.cont_id, *msb, *lsb)?;
+        Some((range(owner, left, right), inner))
+    }
+
+    /// Resolve the positional initializer slot of an unsigned int member of
+    /// a packed struct array, and both bounds in the declaring scope.
+    pub fn packed_uint_member_with(
+        &self,
+        def: DefId,
+        field: &str,
+        mut bound: impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+    ) -> Option<([u32; 2], usize, usize)> {
+        let decl = def.declaration_origin(self.db).as_decl(self.db)?;
+        if !decl.cont_id.data(self.db).declarator(decl.value).dimensions.is_empty() {
+            return None;
+        }
+        let DataTy::PackedNamed(name, dimensions) = def.data_type(self.db)? else { return None };
+        let &[Dimension::Range(left, right)] = dimensions.as_ref() else { return None };
+        let element = normalize_data_ty(self.db, decl.cont_id, DataTy::Named(name));
+        let mut ty = &element.ty;
+        while let Ty::Alias { target, .. } = ty {
+            ty = target;
+        }
+        let Ty::Struct(id) = ty else { return None };
+        let data = id.cont_id.data(self.db);
+        let structure = data.struct_def(id.value);
+        if structure.kind != StructKind::Struct || !structure.packed || structure.tagged
+            || structure.members.len() > 64
+        {
+            return None;
+        }
+        let mut members = structure.members.iter().enumerate()
+            .filter(|(_, member)| member.name.as_ref().is_some_and(|name| name.as_str() == field));
+        let (slot, member) = members.next()?;
+        if members.next().is_some() || !member.dimensions.is_empty() { return None; }
+        let DataTy::Builtin(ty) = &member.ty.as_ref()?.value else { return None };
+        if !matches!(ty.get(), BuiltinDataTy::Int { kind: IntKind::Int, signing: false }) {
+            return None;
+        }
+        let left = u32::try_from(bound(decl.with_value(left))?).ok()?;
+        let right = u32::try_from(bound(decl.with_value(right))?).ok()?;
+        Some(([left, right], slot, structure.members.len()))
+    }
+
+    pub fn enum_member_packed_shape_with(
+        &self,
+        def: DefId,
+        mut bound: impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+    ) -> Option<(u64, bool)> {
         let DefOriginLoc::EnumMember { enum_id, .. } = def.declaration_origin(self.db).loc(self.db)
         else {
             return None;
         };
+        self.enum_shape(*enum_id, &mut bound)
+    }
+
+    fn enum_shape(
+        &self,
+        enum_id: OwnerRef<EnumId>,
+        bound: &mut impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+    ) -> Option<(u64, bool)> {
         let data = enum_id.cont_id.data(self.db);
-        let Some(base) = data.enum_def(enum_id.value).base_ty.clone() else {
+        let enumeration = data.enum_def(enum_id.value);
+        if !enumeration.dimensions.is_empty() {
+            return None;
+        }
+        let Some(base) = enumeration.base_ty.clone() else {
             return Some((32, true));
         };
         let resolved = normalize_data_ty(self.db, enum_id.cont_id, base);
-        let mut ty = &resolved.ty;
+        self.integer_shape(&resolved.ty, bound)
+    }
+
+    fn integer_shape(
+        &self,
+        mut ty: &Ty,
+        bound: &mut impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+    ) -> Option<(u64, bool)> {
         while let Ty::Alias { target, .. } = ty {
             ty = target;
         }
@@ -198,7 +342,128 @@ impl<'db> TypeSystem<'db> {
             BuiltinDataTy::Int { signing, .. } | BuiltinDataTy::Vector { signing, .. } => *signing,
             _ => return None,
         };
-        Some((packed_bit_width(self.db, ty)?, signed))
+        let width = packed_bit_width(self.db, ty).or_else(|| {
+            packed_bit_width_using(ty, |owner, expr| bound(OwnerRef::new(owner, expr)))
+        })?;
+        Some((width, signed))
+    }
+
+    /// Bit coordinates in the packed receiver. Only flatten an unambiguous
+    /// struct of integral fields. In particular, a union has overlapping bits.
+    pub fn packed_member_range_with(
+        &self,
+        receiver: DefId,
+        field: DefId,
+        bound: impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+    ) -> Option<([i32; 2], bool)> {
+        self.packed_struct_selection(receiver, Some(field), bound)
+    }
+
+    /// The whole packed object has the same layout as its individual fields,
+    /// including when the receiver is a process-local variable with no dump.
+    pub fn packed_struct_shape_with(
+        &self,
+        receiver: DefId,
+        bound: impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+    ) -> Option<([i32; 2], bool)> {
+        self.packed_struct_selection(receiver, None, bound)
+    }
+
+    fn packed_struct_selection(
+        &self,
+        receiver: DefId,
+        field: Option<DefId>,
+        mut bound: impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+    ) -> Option<([i32; 2], bool)> {
+        let declaration = receiver.declaration_origin(self.db).as_decl(self.db)?;
+        if !declaration.cont_id.data(self.db).declarator(declaration.value).dimensions.is_empty() {
+            return None;
+        }
+        let inferred = self.type_of_def(receiver);
+        let mut ty = inferred.ty();
+        while let Ty::Alias { target, .. } = ty {
+            ty = target;
+        }
+        let Ty::Struct(struct_id) = ty else { return None };
+        let index = match field.map(|def| def.declaration_origin(self.db).loc(self.db)) {
+            Some(DefOriginLoc::StructMember { struct_id: owner, index }) if owner == struct_id =>
+                Some(*index as usize),
+            Some(_) => return None,
+            None => None,
+        };
+        self.packed_struct_layout(*struct_id, index, &mut bound, 32, &mut 4096)
+    }
+
+    fn packed_struct_layout(
+        &self,
+        struct_id: OwnerRef<StructId>,
+        index: Option<usize>,
+        bound: &mut impl FnMut(OwnerRef<ExprId>) -> Option<i128>,
+        depth: u8,
+        remaining: &mut usize,
+    ) -> Option<([i32; 2], bool)> {
+        // Bound both recursive declarations and repeated nested typedefs.
+        let depth = depth.checked_sub(1)?;
+        let data = struct_id.cont_id.data(self.db);
+        let structure = data.struct_def(struct_id.value);
+        if structure.kind != StructKind::Struct || !structure.packed || structure.tagged
+            || structure.members.is_empty() || structure.members.len() > 256
+        {
+            return None;
+        }
+        *remaining = remaining.checked_sub(structure.members.len())?;
+        let mut offset = 0u64;
+        let mut selection = None;
+        for (position, member) in structure.members.iter().enumerate().rev() {
+            if !member.dimensions.is_empty() {
+                return None;
+            }
+            let declared = member.ty.as_ref()?;
+            let (element, count) = match &declared.value {
+                DataTy::PackedNamed(name, dimensions) => {
+                    let mut count = 1u64;
+                    for dimension in dimensions {
+                        let Dimension::Range(left, right) = dimension else { return None };
+                        let left = i32::try_from(bound(declared.with_value(*left))?).ok()?;
+                        let right = i32::try_from(bound(declared.with_value(*right))?).ok()?;
+                        count = count.checked_mul(u64::from(left.abs_diff(right)) + 1)?;
+                    }
+                    (DataTy::Named(name.clone()), count)
+                }
+                element => (element.clone(), 1),
+            };
+            let resolved = normalize_data_ty(self.db, declared.cont_id, element);
+            let mut ty = &resolved.ty;
+            while let Ty::Alias { target, .. } = ty {
+                ty = target;
+            }
+            let (width, signed) = match ty {
+                Ty::Enum(def) => {
+                    let DataTy::Enum(id) = def.data_type(self.db)? else { return None };
+                    self.enum_shape(id, bound)?
+                }
+                Ty::Struct(nested) => {
+                    let ([msb, _], signed) =
+                        self.packed_struct_layout(*nested, None, bound, depth, remaining)?;
+                    (u64::try_from(msb).ok()? + 1, signed)
+                }
+                _ => self.integer_shape(ty, bound)?,
+            };
+            let width = width.checked_mul(count)?;
+            let end = offset.checked_add(width)?;
+            if width == 0 || end > 4096 {
+                return None;
+            }
+            if index == Some(position) {
+                selection = Some(([(end - 1) as i32, offset as i32], signed));
+            }
+            offset = end;
+        }
+        if index.is_some() {
+            selection
+        } else {
+            Some(([(offset - 1) as i32, 0], structure.signing.unwrap_or(false)))
+        }
     }
 
     pub fn packed_signedness_of_def(&self, def: DefId) -> Option<bool> {

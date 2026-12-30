@@ -422,8 +422,9 @@ fn setup_linking(install_dir: &Path, debug: bool) {
     println!("cargo:rustc-link-lib=static:-bundle=svlang");
     println!("cargo:rustc-link-lib=static:-bundle={}", fmt_lib);
     if !emscripten && env_detection::target_is_windows() {
-        // mimalloc's Windows large-page support pulls in these token APIs.
-        println!("cargo:rustc-link-lib=dylib=Advapi32");
+        // MinGW's import archive is libadvapi32.a on case-sensitive build hosts.
+        let library = if env_detection::target_is_msvc() { "Advapi32" } else { "advapi32" };
+        println!("cargo:rustc-link-lib=dylib={library}");
     }
 }
 

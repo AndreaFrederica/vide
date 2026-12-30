@@ -6,13 +6,14 @@
 //! id when an unrelated body grows, while a structural insertion is allowed
 //! to change the ids of later siblings of the same kind.
 
-use std::hash::{Hash, Hasher};
+use std::{
+    hash::{Hash, Hasher},
+    sync::OnceLock,
+};
 
 use preproc_expand::file::HirFileId;
 use rustc_hash::{FxHashMap, FxHasher};
-use syntax::{
-    SyntaxKind, SyntaxNode, SyntaxTree, has_text_range::HasTextRange, ptr::SyntaxNodePtr,
-};
+use syntax::{SyntaxKind, SyntaxNode, SyntaxTree, ptr::SyntaxNodePtr};
 use triomphe::Arc;
 
 use crate::db::HirDefDb;
@@ -42,21 +43,26 @@ impl SourceAstId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StableSegment {
     kind: SyntaxKind,
     occurrence: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct StablePath(Vec<StableSegment>);
+/// A parent link shares the prefix of every sibling's structural path.
+/// `child` is the fast route within this revision. The stable segment
+/// still identifies the child in a new tree with different token offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeEntry {
+    parent: u32,
+    child: u32,
+    segment: StableSegment,
+}
 
-impl StablePath {
-    fn child(&self, kind: SyntaxKind, occurrence: u32) -> Self {
-        let mut path = self.0.clone();
-        path.push(StableSegment { kind, occurrence });
-        Self(path)
-    }
+#[derive(Debug, Clone)]
+struct DisplayPointers {
+    by_preorder: Vec<Option<SyntaxNodePtr>>,
+    by_ptr: FxHashMap<SyntaxNodePtr, Option<SourceAstId>>,
 }
 
 /// The node table behind [`SourceAstId`]. Unique root-buffer nodes retain an
@@ -64,83 +70,110 @@ impl StablePath {
 /// resolved by their syntax-node identity and structural path. `by_preorder`
 /// records each id's depth-first preorder index so source positions can be
 /// compared within one revision without touching revision-local ranges.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AstIdMap {
-    nodes: FxHashMap<SourceAstId, SyntaxNodePtr>,
-    by_ptr: FxHashMap<SyntaxNodePtr, SourceAstId>,
+    tree: SyntaxTree,
+    nodes: Vec<NodeEntry>,
+    display: OnceLock<DisplayPointers>,
     by_identity: FxHashMap<usize, SourceAstId>,
-    by_path: FxHashMap<StablePath, SourceAstId>,
-    paths: FxHashMap<SourceAstId, StablePath>,
     by_preorder: FxHashMap<SourceAstId, u32>,
 }
 
+// All tables are derived from the same immutable tree. Looking up source
+// coordinates must never change the equality of a memoized query result.
+impl PartialEq for AstIdMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.tree == other.tree
+    }
+}
+
+impl Eq for AstIdMap {}
+
 impl AstIdMap {
     pub(crate) fn from_source(tree: &SyntaxTree) -> Self {
-        let mut candidates = Vec::new();
-        let mut paths: Vec<StablePath> = Vec::new();
-        let mut child_counts: Vec<FxHashMap<SyntaxKind, u32>> = Vec::new();
+        // Retain the shared tree while the table contains its node identities.
+        let mut map = Self {
+            tree: tree.clone(),
+            nodes: Vec::new(),
+            display: OnceLock::new(),
+            by_identity: FxHashMap::default(),
+            by_preorder: FxHashMap::default(),
+        };
         let root = tree.root();
-
-        for event in root.node_preorder() {
-            match event {
-                syntax::WalkEvent::Enter(node) => {
-                    let path = next_path(&paths, &mut child_counts, node.kind());
-                    let ptr = node.text_range().map(|_| SyntaxNodePtr::from_node(node));
-                    candidates.push((path.clone(), ptr, node.identity()));
-                    paths.push(path);
-                    child_counts.push(FxHashMap::default());
-                }
-                syntax::WalkEvent::Leave(_) => {
-                    paths.pop();
-                    child_counts.pop();
-                }
-            }
-        }
-
-        let mut nodes = FxHashMap::default();
-        let mut by_ptr = FxHashMap::default();
-        let mut by_identity = FxHashMap::default();
-        let mut by_path = FxHashMap::default();
-        let mut paths_by_id = FxHashMap::default();
-        let mut by_preorder = FxHashMap::default();
-        let mut ptr_counts = FxHashMap::<SyntaxNodePtr, u32>::default();
-        for ptr in candidates.iter().filter_map(|(_, ptr, _)| *ptr) {
-            *ptr_counts.entry(ptr).or_default() += 1;
-        }
-        let mut used = FxHashMap::<SourceAstId, StablePath>::default();
-        for (preorder, (path, ptr, identity)) in candidates.into_iter().enumerate() {
-            let mut salt = 0;
-            let id = loop {
-                let id = if path.0.is_empty() { SourceAstId(0) } else { stable_id(&path, salt) };
-                match used.get(&id) {
-                    None => break id,
-                    Some(existing) if existing == &path => break id,
-                    Some(_) => salt += 1,
-                }
+        let mut path = Vec::new();
+        map.insert(root, SourceAstId(0), 0, 0, StableSegment { kind: root.kind(), occurrence: 0 });
+        let mut frames = vec![(0, root.children_with_idx(), FxHashMap::default())];
+        while let Some((parent, children, counts)) = frames.last_mut() {
+            let Some((index, element)) = children.next() else {
+                frames.pop();
+                path.pop();
+                continue;
             };
-            used.insert(id, path.clone());
-            paths_by_id.insert(id, path.clone());
-            by_identity.insert(identity, id);
-            by_path.insert(path, id);
-            by_preorder.insert(id, preorder as u32);
-            if let Some(ptr) = ptr.filter(|ptr| ptr_counts.get(ptr) == Some(&1)) {
-                nodes.insert(id, ptr);
-                by_ptr.insert(ptr, id);
+            let Some(node) = element.as_node() else { continue };
+            let kind = node.kind();
+            let count = counts.entry(kind).or_insert(0);
+            let segment = StableSegment { kind, occurrence: *count };
+            *count += 1;
+            path.push(segment);
+
+            // Each (parent path, kind, occurrence) is unique in the walk.
+            let mut salt = 0;
+            let mut id = stable_id(&path, salt);
+            while map.by_preorder.contains_key(&id) {
+                salt += 1;
+                id = stable_id(&path, salt);
             }
+            let preorder = map.insert(node, id, *parent, index as u32, segment);
+            frames.push((preorder, node.children_with_idx(), FxHashMap::default()));
         }
-        Self { nodes, by_ptr, by_identity, by_path, paths: paths_by_id, by_preorder }
+        map
+    }
+
+    fn insert(
+        &mut self,
+        node: SyntaxNode<'_>,
+        id: SourceAstId,
+        parent: u32,
+        child: u32,
+        segment: StableSegment,
+    ) -> u32 {
+        let preorder = self.nodes.len() as u32;
+        self.nodes.push(NodeEntry { parent, child, segment });
+        self.by_identity.insert(node.identity(), id);
+        self.by_preorder.insert(id, preorder);
+        preorder
     }
 
     pub fn len(&self) -> usize {
-        self.by_path.len()
+        self.nodes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_path.is_empty()
+        self.nodes.is_empty()
     }
 
     pub fn ptr(&self, id: SourceAstId) -> Option<SyntaxNodePtr> {
-        self.nodes.get(&id).copied()
+        let index = self.preorder(id)? as usize;
+        let ptr = self.display_pointers().by_preorder[index]?;
+        (self.id_of_ptr(ptr) == Some(id)).then_some(ptr)
+    }
+
+    // Workspace indexing needs structural identities for every file but
+    // display coordinates only for files queried by the editor. Resolve all
+    // coordinates in a requested file together to detect macro collisions.
+    fn display_pointers(&self) -> &DisplayPointers {
+        self.display.get_or_init(|| {
+            let mut by_preorder = vec![None; self.nodes.len()];
+            let mut by_ptr = FxHashMap::default();
+            for event in self.tree.root().node_preorder() {
+                let syntax::WalkEvent::Enter(node) = event else { continue };
+                let Some(ptr) = SyntaxNodePtr::try_from_node(node) else { continue };
+                let id = self.by_identity[&node.identity()];
+                by_preorder[self.by_preorder[&id] as usize] = Some(ptr);
+                by_ptr.entry(ptr).and_modify(|id| *id = None).or_insert(Some(id));
+            }
+            DisplayPointers { by_preorder, by_ptr }
+        })
     }
 
     /// Depth-first preorder index of a node within its file. Comparable only
@@ -155,38 +188,36 @@ impl AstIdMap {
         id: SourceAstId,
         tree: &'tree SyntaxTree,
     ) -> Option<SyntaxNode<'tree>> {
-        if let Some(node) = self.ptr(id).and_then(|ptr| ptr.to_node(tree)) {
+        let mut index = self.preorder(id)?;
+        let mut node = tree.root();
+        let same_tree = &self.tree == tree;
+        if !same_tree && let Some(node) = self.ptr(id).and_then(|ptr| ptr.to_node(tree)) {
             return Some(node);
         }
-        let target_path = self.paths.get(&id)?;
-        let root = tree.root();
-        let mut paths: Vec<StablePath> = Vec::new();
-        let mut child_counts: Vec<FxHashMap<SyntaxKind, u32>> = Vec::new();
-        for event in root.node_preorder() {
-            match event {
-                syntax::WalkEvent::Enter(node) => {
-                    let path = next_path(&paths, &mut child_counts, node.kind());
-                    if &path == target_path {
-                        return Some(node);
-                    }
-                    paths.push(path);
-                    child_counts.push(FxHashMap::default());
-                }
-                syntax::WalkEvent::Leave(_) => {
-                    paths.pop();
-                    child_counts.pop();
-                }
-            }
+        let mut path = Vec::new();
+        while index != 0 {
+            let entry = &self.nodes[index as usize];
+            path.push(entry);
+            index = entry.parent;
         }
-        None
+        for entry in path.into_iter().rev() {
+            node = if same_tree {
+                node.child_node(entry.child as usize)?
+            } else {
+                node.children()
+                    .filter_map(|element| element.as_node())
+                    .filter(|child| child.kind() == entry.segment.kind)
+                    .nth(entry.segment.occurrence as usize)?
+            };
+        }
+        Some(node)
     }
 
     pub fn id_of_node(&self, node: SyntaxNode<'_>) -> Option<SourceAstId> {
-        self.by_identity.get(&node.identity()).copied().or_else(|| {
-            node.text_range()
-                .map(|_| SyntaxNodePtr::from_node(node))
-                .and_then(|ptr| self.id_of_ptr(ptr))
-        })
+        self.by_identity
+            .get(&node.identity())
+            .copied()
+            .or_else(|| SyntaxNodePtr::try_from_node(node).and_then(|ptr| self.id_of_ptr(ptr)))
     }
 
     pub fn id_of_node_in_tree(
@@ -194,36 +225,18 @@ impl AstIdMap {
         tree: &SyntaxTree,
         target: SyntaxNode<'_>,
     ) -> Option<SourceAstId> {
-        let root = tree.root();
-        let mut target_root = target;
-        while let Some(parent) = target_root.parent() {
-            target_root = parent;
+        if target.tree_root() != tree.root() {
+            return None;
         }
-        (target_root == root).then(|| self.by_identity.get(&target.identity()).copied()).flatten()
+        self.by_identity.get(&target.identity()).copied()
     }
 
     pub fn id_of_ptr(&self, ptr: SyntaxNodePtr) -> Option<SourceAstId> {
-        self.by_ptr.get(&ptr).copied()
+        self.display_pointers().by_ptr.get(&ptr).copied().flatten()
     }
 }
 
-fn next_path(
-    paths: &[StablePath],
-    child_counts: &mut [FxHashMap<SyntaxKind, u32>],
-    kind: SyntaxKind,
-) -> StablePath {
-    let Some(parent) = paths.last() else {
-        return StablePath(Vec::new());
-    };
-    let count = child_counts
-        .last_mut()
-        .expect("every syntax node has a child-count frame")
-        .entry(kind)
-        .and_modify(|count| *count += 1)
-        .or_insert(0);
-    parent.child(kind, *count)
-}
-fn stable_id(path: &StablePath, salt: u64) -> SourceAstId {
+fn stable_id(path: &[StableSegment], salt: u64) -> SourceAstId {
     let mut hi = FxHasher::default();
     path.hash(&mut hi);
     salt.hash(&mut hi);
@@ -270,6 +283,39 @@ mod tests {
             let node = map.node(id, &tree).expect("every AST id must resolve");
             assert_eq!(map.id_of_node(node), Some(id));
         }
+    }
+
+    #[test]
+    fn structural_queries_defer_source_projection_without_changing_identity() {
+        let tree = parse("module m; wire a; endmodule\n");
+        let other_tree = parse("module m; wire a; endmodule\n");
+        let map = AstIdMap::from_source(&tree);
+        let copy = map.clone();
+        let root = tree.root();
+        let id = map.id_of_node_in_tree(&tree, root).unwrap();
+        assert_eq!(map.id_of_node_in_tree(&other_tree, root), None);
+        assert_eq!(map.node(id, &tree), Some(root));
+        assert!(map.display.get().is_none());
+        assert_eq!(map.ptr(id), Some(SyntaxNodePtr::from_node(root)));
+        assert!(map.display.get().is_some());
+        assert_eq!(map, copy);
+        assert_ne!(map, AstIdMap::from_source(&other_tree));
+    }
+
+    #[test]
+    fn macro_siblings_sharing_display_ranges_round_trip_by_child_index() {
+        let tree = parse("`define PAIR wire left; wire right;\nmodule m; `PAIR `PAIR endmodule\n");
+        let map = AstIdMap::from_source(&tree);
+        let mut structural = 0;
+        for event in tree.root().node_preorder() {
+            let syntax::WalkEvent::Enter(node) = event else { continue };
+            let id = map.id_of_node(node).unwrap();
+            assert_eq!(map.node(id, &tree), Some(node));
+            if map.ptr(id).is_none() {
+                structural += 1;
+            }
+        }
+        assert!(structural > 1);
     }
 
     #[test]

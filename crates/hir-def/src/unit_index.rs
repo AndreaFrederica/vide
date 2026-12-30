@@ -110,7 +110,7 @@ impl UnitIndex {
 pub fn unit_index(db: &dyn HirDefDb) -> Arc<UnitIndex> {
     let mut index = UnitIndex::default();
 
-    for file_id in db.files().iter() {
+    for file_id in db.indexed_source_files().iter() {
         let file_id = HirFileId::File(*file_id);
         let item_tree = db.item_tree(file_id);
         let owner_table = db.owner_table(file_id);

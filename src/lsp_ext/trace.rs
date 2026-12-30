@@ -91,6 +91,7 @@ pub(crate) struct TraceOptions {
     pub max_signals: Option<usize>,
     pub max_assignments: Option<usize>,
     pub include_compilation: Option<bool>,
+    pub known_compilation: Option<String>,
     pub interface_member: Option<String>,
     pub interface_backing: Option<String>,
     #[serde(default)]
@@ -117,6 +118,8 @@ pub(crate) struct TraceResult {
     pub frontier: Vec<Frontier>,
     pub diagnostics: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub compilation_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compilation: Option<TraceCompilation>,
 }
 
@@ -142,6 +145,10 @@ pub(crate) struct TraceCompilation {
     pub default_timescale: Option<String>,
     pub defines: Vec<String>,
     pub complete: bool,
+    #[serde(default)]
+    pub input_issue_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_issues: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -162,6 +169,8 @@ pub(crate) struct Signal {
     pub id: usize,
     pub name: String,
     pub declaration: Option<Location>,
+    #[serde(rename = "portRedeclarations", default, skip_serializing_if = "Vec::is_empty")]
+    pub port_redeclarations: Vec<Location>,
     #[serde(rename = "hierarchicalModules", default, skip_serializing_if = "Option::is_none")]
     pub hierarchical_modules: Option<Vec<HierarchicalReferenceModule>>,
     #[serde(rename = "hasMoreHierarchicalModules", default, skip_serializing_if = "Option::is_none")]
@@ -176,10 +185,16 @@ pub(crate) struct Signal {
     pub packed_dimensions: Option<Vec<[i32; 2]>>,
     #[serde(rename = "packedDimensionCount", default, skip_serializing_if = "Option::is_none")]
     pub packed_dimension_count: Option<usize>,
+    #[serde(rename = "packedElementRange", default, skip_serializing_if = "Option::is_none")]
+    pub packed_element_range: Option<[i32; 2]>,
+    #[serde(rename = "namedPackedArray", default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_packed_array: bool,
     #[serde(rename = "packedStruct", skip_serializing_if = "Option::is_none")]
     pub packed_struct: Option<Location>,
     #[serde(rename = "lexicalScope", default, skip_serializing_if = "Vec::is_empty")]
     pub lexical_scope: Vec<String>,
+    #[serde(rename = "proceduralLoopVariable", default, skip_serializing_if = "std::ops::Not::not")]
+    pub procedural_loop_variable: bool,
     #[serde(rename = "enumValue", default, skip_serializing_if = "Option::is_none")]
     pub enum_value: Option<ide::assignment_trace::TraceEnumValue>,
     #[serde(rename = "enumValueUnavailable", default, skip_serializing_if = "Option::is_none")]
@@ -206,9 +221,13 @@ pub(crate) struct HierarchicalReferenceModule {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Assignment {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primitive: Option<ide::assignment_trace::PrimitiveTerminal>,
     pub location: Location,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<Location>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preceding_runtime_guard: Option<Location>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macro_operator: Option<MacroOperator>,
     pub targets: Vec<usize>,
@@ -272,6 +291,8 @@ pub(crate) struct Assignment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linear_write_order: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_offset_fs: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub initialization_at_start: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unresolved_control_only: Option<bool>,
@@ -318,6 +339,8 @@ pub(crate) struct HierarchicalTarget {
     pub interface_index: Option<ide::assignment_trace::AssignmentValue<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface_range: Option<[i32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_range_required: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface_component: Option<[u32; 2]>,
 }
@@ -336,6 +359,14 @@ pub(crate) struct GenerateLabel {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct GenerateParameter {
+    pub name: String,
+    pub declaration: Location,
+    #[serde(rename = "packedDimensions", default, skip_serializing_if = "Option::is_none")]
+    pub packed_dimensions: Option<Vec<[i32; 2]>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct GenerateBranch {
     pub selected: Option<GenerateLabel>,
     pub alternatives: Vec<GenerateLabel>,
@@ -343,8 +374,14 @@ pub(crate) struct GenerateBranch {
     pub loop_scope: bool,
     #[serde(rename = "loopVariable", default, skip_serializing_if = "Option::is_none")]
     pub loop_variable: Option<String>,
+    #[serde(rename = "loopTest", default, skip_serializing_if = "Option::is_none")]
+    pub loop_test: Option<ide::assignment_trace::GenerateLoopTest>,
     #[serde(rename = "loneIfCondition", default, skip_serializing_if = "Option::is_none")]
     pub lone_if_condition: Option<ide::assignment_trace::AssignmentValue<usize>>,
+    #[serde(rename = "selectedIfCondition", default, skip_serializing_if = "Option::is_none")]
+    pub selected_if_condition: Option<ide::assignment_trace::AssignmentValue<usize>>,
+    #[serde(rename = "conditionParameters", default, skip_serializing_if = "Vec::is_empty")]
+    pub condition_parameters: Vec<GenerateParameter>,
     #[serde(rename = "caseWithoutDefault", default, skip_serializing_if = "Option::is_none")]
     pub case_without_default: Option<ide::assignment_trace::GenerateCaseMatch>,
 }
@@ -385,8 +422,12 @@ pub(crate) struct CaseEntry {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Input {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_index: Option<ide::assignment_trace::ProceduralLoopIndex<usize>>,
     pub signal: usize,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_bits: Vec<i32>,
     pub edge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_qualifier: Option<Option<ide::assignment_trace::GuardExpression<usize>>>,
@@ -407,6 +448,8 @@ pub(crate) struct Input {
     pub interface_index: Option<ide::assignment_trace::AssignmentValue<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface_range: Option<[i32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_range_required: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface_component: Option<[u32; 2]>,
 }

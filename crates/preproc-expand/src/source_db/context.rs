@@ -128,11 +128,12 @@ fn collect_context_source(
     Ok(())
 }
 
+#[salsa::tracked(lru = 32, returns(clone))]
 pub(crate) fn source_preproc_context_index_for_profile(
     db: &dyn PreprocDb,
-    profile_id: Option<CompilationProfileId>,
+    key: crate::db::PreprocProfileQueryKey,
 ) -> Arc<SourcePreprocContextIndex> {
-    let plan = db.compilation_plan_for_profile(profile_id);
+    let plan = db.compilation_plan_for_profile(key.profile_id(db));
     let mut contexts_by_file = FxHashMap::<FileId, UniqVec<FileId, FileId>>::default();
     let mut skipped_models = 0usize;
 

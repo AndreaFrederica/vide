@@ -307,6 +307,10 @@ impl<Store: ModuleItemStore> LoweringCtx<Store> {
     }
 
     fn lower_for_loop_stmt(&mut self, stmt: ast::ForLoopStatement, stmt_id: StmtId) -> StmtKind {
+        let scope = self.owner_for_node(stmt.syntax(), OwnerKind::Block);
+        if let Some(owner) = scope {
+            self.enter_body_scope(owner);
+        }
         let mut initializers = stmt.initializers().children().peekable();
 
         let inits = match initializers.peek().map(|init| init.syntax().kind()) {
@@ -341,6 +345,9 @@ impl<Store: ModuleItemStore> LoweringCtx<Store> {
         let stop = self.lower_expr_opt(stmt.stop_expr());
         let steps = stmt.steps().children().map(|step| self.lower_expr(step)).collect();
         let stmt = self.lower_stmt(stmt.statement());
+        if let Some(owner) = scope {
+            self.leave_body_scope(owner);
+        }
 
         StmtKind::For { inits, stop, steps, stmt }
     }

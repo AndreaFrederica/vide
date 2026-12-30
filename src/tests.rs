@@ -136,6 +136,27 @@ endmodule";
     assert_eq!(module.assignments.len(), 2);
     assert!(module.signals.iter().all(|signal| signal.name != "c"));
     assert!(module.frontier.is_empty());
+    assert!(module.compilation_key.is_none());
+    let with_inputs = |id, key| {
+        request(
+            id,
+            TraceDrivers::METHOD,
+            position_of(text, "q <= b"),
+            TraceOptions {
+                include_compilation: Some(true),
+                known_compilation: key,
+                ..TraceOptions::default()
+            },
+        )
+    };
+    let first = with_inputs(401, None);
+    let key = first.compilation_key.unwrap();
+    assert!(first.compilation.unwrap().files.contains(&uri));
+    let reused = with_inputs(501, Some(key.clone()));
+    assert_eq!(reused.compilation_key, Some(key));
+    assert!(reused.compilation.is_none());
+    assert_eq!(reused.assignments.len(), 2);
+    assert!(with_inputs(601, Some("stale".into())).compilation.is_some());
     shutdown_test_server(&client, server);
 }
 

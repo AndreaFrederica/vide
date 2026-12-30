@@ -1,4 +1,4 @@
-use super::{SourceBufferId, SourceBufferRange};
+use super::{SourceBufferId, SourceBufferRange, SyntaxTreeBufferIds};
 use crate::{
     syntax::{SyntaxKind, ffi},
     token::TokenKind,
@@ -184,6 +184,24 @@ pub enum TokenOrigin {
 }
 
 impl Trace {
+    pub fn buffer_ids(&self) -> SyntaxTreeBufferIds {
+        SyntaxTreeBufferIds {
+            root_buffer_id: self.root_buffer_id,
+            source_buffers: self.source_buffers.clone(),
+        }
+    }
+
+    /// Copy just the inputs consumed by the source preprocessing tables.
+    pub fn clone_directives(&self) -> Self {
+        Self {
+            root_buffer_id: self.root_buffer_id,
+            source_buffers: self.source_buffers.clone(),
+            events: self.events.clone(),
+            include_edges: self.include_edges.clone(),
+            emitted_tokens: Vec::new(),
+        }
+    }
+
     pub(crate) fn from_raw(raw: ffi::RawTrace) -> Self {
         Self {
             root_buffer_id: raw.root_buffer_id,

@@ -7,7 +7,7 @@ use crate::{
     container::{InFile, ScopeChain},
     db::HirDefDb,
     def_id::DefId,
-    module::instantiation::InstanceId,
+    module::{instantiation::InstanceId, modport::ModportSelection},
     owner::{OwnerId, OwnerKind},
     symbol::{DefKind, NameContext, Resolution, ScopeData},
 };
@@ -431,7 +431,7 @@ pub fn resolve_interface_operand(
     db: &dyn HirDefDb,
     port: DefId,
     name: &Ident,
-) -> Option<Vec<(DefId, Option<[i32; 2]>)>> {
+) -> Option<Vec<(DefId, ModportSelection)>> {
     let (owner, interface, modport) = port.interface_port(db)?;
     let definition = resolve_name(db, owner, interface.as_ref()?, NameContext::Type).unique()?;
     if definition.kind(db) != DefKind::Interface { return None; }
@@ -447,7 +447,7 @@ pub fn resolve_generic_interface_operand(
     instance_type: DefId,
     actual_modport: Option<&Ident>,
     name: &Ident,
-) -> Option<Vec<(DefId, Option<[i32; 2]>)>> {
+) -> Option<Vec<(DefId, ModportSelection)>> {
     let (_, interface, modport) = port.interface_port(db)?;
     if interface.is_some() || modport.is_some() || instance_type.kind(db) != DefKind::Interface {
         return None;
@@ -479,7 +479,7 @@ fn interface_scope_member(
     modport: Option<&Ident>,
     name: &Ident,
     allow_alias: bool,
-) -> Option<Vec<(Resolution<DefId>, Option<[i32; 2]>)>> {
+) -> Option<Vec<(Resolution<DefId>, ModportSelection)>> {
     use crate::module::modport::ModportPortKind;
     let scope = descend_scope(db, interface)?;
     if let Some(modport) = modport {
@@ -496,7 +496,7 @@ fn interface_scope_member(
             return None;
         }
         let (underlying, range) = match &member.kind {
-            ModportPortKind::Simple { .. } => (name, None),
+            ModportPortKind::Simple { .. } => (name, ModportSelection::Whole),
             ModportPortKind::Explicit { target, range, .. } if allow_alias => (target.as_ref()?, *range),
             ModportPortKind::Concatenated { parts, .. } if allow_alias => {
                 return Some(parts.iter().map(|(name, range)| {
@@ -507,7 +507,7 @@ fn interface_scope_member(
         };
         return Some(vec![(db.scope(scope).lookup(NameContext::Value, underlying), range)]);
     }
-    Some(vec![(db.scope(scope).lookup(NameContext::Value, name), None)])
+    Some(vec![(db.scope(scope).lookup(NameContext::Value, name), ModportSelection::Whole)])
 }
 
 /// Resolves a member of a struct, union or enum value.

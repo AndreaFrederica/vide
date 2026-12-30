@@ -21,7 +21,7 @@ pub fn constraint_tokens(
     query.for_each_model(db, |model, mapped| {
         let parsed = db.parsed_compilation_unit(model);
         let tokens = parsed
-            .preprocessor_trace
+            .preprocessor_trace()
             .as_ref()
             .and_then(|trace| read_constraint(trace, mapped, file_id, anchor, name));
         match (&agreed, tokens) {

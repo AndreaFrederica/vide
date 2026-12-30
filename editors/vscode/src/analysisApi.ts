@@ -3,12 +3,13 @@ import type { LanguageClient } from 'vscode-languageclient/node';
 import { CancellationTokenSource, RequestType, type Location, type Range, type TextDocumentPositionParams } from 'vscode-languageserver-protocol';
 
 export interface TraceParams extends TextDocumentPositionParams {
-  options?: { module?: string; maxDepth?: number; maxSignals?: number; maxAssignments?: number; includeCompilation?: boolean };
+  options?: { module?: string; maxDepth?: number; maxSignals?: number; maxAssignments?: number; includeCompilation?: boolean; knownCompilation?: string };
 }
 
 export interface TraceResult {
   schemaVersion: 1;
   revision: string;
+  compilationKey?: string;
   scope: 'file' | 'module';
   root: number;
   signals: Array<{ id: number; name: string; declaration: Location | null; signed?: boolean; packedRange?: [number, number] }>;

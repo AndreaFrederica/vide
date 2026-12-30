@@ -183,9 +183,12 @@ impl CompilationPlan {
             (Some(ordered_sources), Some(index)) => ordered_sources
                 .iter()
                 .filter_map(|path| {
-                    let file = index
-                        .get_path(path)
-                        .filter(|file| db.file_kind(*file).is_semantic_compilation_unit());
+                    // An explicitly ordered simulator input may be a .svh
+                    // containing only macros. Headers discovered by scanning
+                    // still enter through the includer's tree.
+                    let file = index.get_path(path).filter(|file| {
+                        !matches!(db.file_kind(*file), SourceFileKind::ProjectManifest)
+                    });
                     if file.is_none() {
                         missing_ordered_sources.push(path.clone());
                     }
@@ -210,7 +213,7 @@ impl CompilationPlan {
                                 Some(file)
                                     if matches!(
                                         db.file_kind(file),
-                                        SourceFileKind::SystemVerilog
+                                        SourceFileKind::SystemVerilog | SourceFileKind::IncludeHeader
                                     ) && seen.insert(file) =>
                                 {
                                     Some(file)
@@ -385,20 +388,20 @@ fn include_buffers_for_plan_with_roots(
     let mut seen_buffer_paths = FxHashSet::default();
     let mut buffers = Vec::new();
 
-    for file_id in db.files().iter().copied() {
-        if db.file_is_project_ignored(file_id) {
+    // Slang opens compilation roots by exact path. Register them before
+    // deduplicating includes, which may use aliases of those same files.
+    let files = db.files();
+    let roots = plan.roots.iter().copied().filter(|_| include_roots);
+    let includes = files.iter().copied().filter(|file| !root_files.contains(file));
+    for file_id in roots.chain(includes) {
+        let semantic_root = root_files.contains(&file_id);
+        if !semantic_root && db.file_is_project_ignored(file_id) {
             continue;
         }
 
-        let include_header_in_include_path = plan.is_include_header_in_include_paths(db, file_id);
-        let semantic_root = root_files.contains(&file_id)
-            && matches!(
-                db.file_kind(file_id),
-                SourceFileKind::SystemVerilog | SourceFileKind::LibraryMap
-            );
         if !semantic_root
-            && !include_header_in_include_path
             && !plan.include_only.contains(&file_id)
+            && !plan.is_include_header_in_include_paths(db, file_id)
         {
             continue;
         }
@@ -411,7 +414,9 @@ fn include_buffers_for_plan_with_roots(
                     path
                 );
             }
-            continue;
+            if !semantic_root {
+                continue;
+            }
         }
         seen_files.insert_path(&path, file_id);
 
@@ -591,14 +596,9 @@ fn literal_include_targets(
         predefines: predefines.to_vec(),
         ..SyntaxTreeOptions::without_include_expansion()
     };
-    let parsed = SyntaxTree::from_file_in_memory_with_options_and_trace(
-        &db.file_text(file_id),
-        &name,
-        &path,
-        &options,
-    );
-    let trace = parsed.preprocessor_trace;
-    let model = SourcePreprocModel::from_trace(trace)
+    let tree =
+        SyntaxTree::from_file_in_memory_with_options(&db.file_text(file_id), &name, &path, &options);
+    let model = SourcePreprocModel::from_trace(tree.preprocessor_directives())
         .map_err(|err| IncludeScanIssue { file_id, reason: IncludeScanIssueReason::Model(err) })?;
     Ok(model.include_graph().directives().to_vec())
 }

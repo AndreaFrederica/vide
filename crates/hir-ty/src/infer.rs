@@ -356,6 +356,8 @@ fn normalize_data_ty_inner(
             Some(StructKind::Struct) | None => TyResult::new(Ty::Struct(struct_id)),
         },
         DataTy::Named(named) => type_of_named_data_ty(db, container, named, seen),
+        // The array and its element have different widths and index domains.
+        DataTy::PackedNamed(..) => TyResult::new(Ty::Unknown),
         DataTy::Enum(_) => {
             owner.map(Ty::Enum).map(TyResult::new).unwrap_or_else(|| TyResult::new(Ty::Unknown))
         }

@@ -1,5 +1,5 @@
 use ide::assignment_trace::{
-    AssignmentInputKind, AssignmentKind, TraceBudget, TraceDirection, TraceLimit, TriggerEdge,
+    AssignmentInputKind, AssignmentKind, ProceduralLoopIndex, TraceBudget, TraceDirection, TraceLimit, TriggerEdge,
 };
 
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
         lsp_error::LspError,
         to_proto,
         trace::{
-            Assignment, ConstraintSourceToken, ConstraintTokensParams, Frontier, GenerateBranch, GenerateLabel, Guard,
+            Assignment, ConstraintSourceToken, ConstraintTokensParams, Frontier, GenerateBranch, GenerateLabel, GenerateParameter, Guard,
             HierarchicalReferenceModule, HierarchicalTarget, Input,
             InterfaceArrayAccess, MacroExpansion, MacroExpansionsParams, Signal, TRACE_VERSION, TraceCompilation, TraceParams,
             TraceResult,
@@ -185,6 +185,9 @@ fn trace(
                 id,
                 name: signal.name,
                 declaration,
+                port_redeclarations: signal.port_redeclarations.into_iter()
+                    .map(|location| to_proto::location(&snap, location))
+                    .collect::<anyhow::Result<_>>()?,
                 hierarchical_modules: modules,
                 has_more_hierarchical_modules: more_modules.then_some(true),
                 signed: signal.signed,
@@ -192,8 +195,11 @@ fn trace(
                 plain_resolved_net: signal.plain_resolved_net.then_some(true),
                 packed_dimensions: signal.packed_dimensions,
                 packed_dimension_count: signal.packed_dimension_count,
+                packed_element_range: signal.packed_element_range,
+                named_packed_array: signal.named_packed_array,
                 packed_struct,
                 lexical_scope: signal.lexical_scope,
+                procedural_loop_variable: signal.procedural_loop_variable,
                 enum_value: signal.enum_value,
                 enum_value_unavailable: signal.enum_value_unavailable,
                 package_parameter_value: signal.package_parameter_value,
@@ -207,6 +213,7 @@ fn trace(
         .map(|assignment| {
             let kind = match assignment.kind {
                 AssignmentKind::Continuous => "continuous",
+                AssignmentKind::Primitive => "primitive",
                 AssignmentKind::Blocking => "blocking",
                 AssignmentKind::Nonblocking => "nonblocking",
                 AssignmentKind::Initialization => "initialization",
@@ -235,8 +242,15 @@ fn trace(
                         ),
                     };
                     Ok(Input {
+                        loop_index: input.loop_index.and_then(|bounds| Some(match bounds {
+                            ProceduralLoopIndex::Fixed { start, end_exclusive } =>
+                                ProceduralLoopIndex::Fixed { start, end_exclusive },
+                            ProceduralLoopIndex::Parameter { start, end_parameter } =>
+                                ProceduralLoopIndex::Parameter { start, end_parameter: *ids.get(&end_parameter)? },
+                        })),
                         signal: ids[&input.signal],
                         kind: kind.into(),
+                        read_bits: input.read_bit.into_iter().collect(),
                         edge: edge.map(str::to_owned),
                         trigger_qualifier: input.trigger_qualifier.map(|expression| {
                             expression.try_map(&|def| ids.get(&def).copied())
@@ -250,7 +264,11 @@ fn trace(
                         interface_range: input
                             .interface_operand
                             .as_ref()
-                            .and_then(|operand| operand.range),
+                            .and_then(|operand| operand.selection.fixed()),
+                        interface_range_required: input
+                            .interface_operand
+                            .as_ref()
+                            .and_then(|operand| operand.requires_range().then_some(true)),
                         interface_component: input
                             .interface_operand
                             .as_ref()
@@ -289,9 +307,14 @@ fn trace(
                 .and_then(|value| value.try_map(&|def| ids.get(&def).copied()));
             Ok(Assignment {
                 kind: kind.into(),
+                primitive: assignment.primitive,
                 location: to_proto::location(&snap, assignment.location)?,
                 process: assignment
                     .process
+                    .map(|range| to_proto::location(&snap, range))
+                    .transpose()?,
+                preceding_runtime_guard: assignment
+                    .preceding_runtime_guard
                     .map(|range| to_proto::location(&snap, range))
                     .transpose()?,
                 macro_operator: assignment.macro_operator.map(|operator| {
@@ -325,7 +348,11 @@ fn trace(
                             interface_range: target
                                 .interface_operand
                                 .as_ref()
-                                .and_then(|operand| operand.range),
+                                .and_then(|operand| operand.selection.fixed()),
+                            interface_range_required: target
+                                .interface_operand
+                                .as_ref()
+                                .and_then(|operand| operand.requires_range().then_some(true)),
                             interface_component: target
                                 .interface_operand
                                 .as_ref()
@@ -391,10 +418,19 @@ fn trace(
                 generate_branches: assignment
                     .generate_branches
                     .into_iter()
-                    .map(|branch| GenerateBranch {
+                    .map(|branch| Ok(GenerateBranch {
                         loop_scope: branch.loop_scope,
                         loop_variable: branch.loop_variable,
+                        loop_test: branch.loop_test,
                         lone_if_condition: branch.lone_if_condition,
+                        selected_if_condition: branch.selected_if_condition,
+                        condition_parameters: branch.condition_parameters.into_iter()
+                            .map(|parameter| Ok(GenerateParameter {
+                                name: parameter.name,
+                                declaration: to_proto::location(&snap, parameter.declaration)?,
+                                packed_dimensions: parameter.packed_dimensions,
+                            }))
+                            .collect::<anyhow::Result<_>>()?,
                         case_without_default: branch.case_without_default,
                         selected: branch.selected.and_then(|site| generate_label(&snap, site)),
                         alternatives: branch
@@ -402,8 +438,8 @@ fn trace(
                             .into_iter()
                             .filter_map(|site| generate_label(&snap, site))
                             .collect(),
-                    })
-                    .collect(),
+                    }))
+                    .collect::<anyhow::Result<_>>()?,
                 has_unresolved_operands: assignment.has_unresolved_operands,
                 trigger_resolved: assignment.trigger_resolved,
                 latch_process: assignment.latch_process.then_some(true),
@@ -424,12 +460,17 @@ fn trace(
                 delayed_nonblocking_value: assignment.delayed_nonblocking_value
                     .and_then(|(value, delay)| Some((value.try_map(&|def| ids.get(&def).copied())?, delay.to_string()))),
                 linear_write_order: assignment.linear_write_order,
+                initial_offset_fs: assignment.initial_offset_fs.map(|offset| offset.to_string()),
                 initialization_at_start: assignment.initialization_at_start.then_some(true),
                 unresolved_control_only: (assignment.unresolved_control_only && value.is_some())
                     .then_some(true),
                 target_range: assignment.target_range,
                 target_coordinates: assignment.target_coordinates,
-                value: if has_element_index || has_target_field { None } else { value.clone() },
+                value: if has_element_index || (has_target_field && assignment.target_range.is_none()) {
+                    None
+                } else {
+                    value.clone()
+                },
                 word_read: assignment.word_read.and_then(|(signal, index)| {
                     Some(crate::lsp_ext::trace::WordRead {
                         signal: *ids.get(&signal)?,
@@ -507,9 +548,17 @@ fn trace(
     if assignments.iter().any(|assignment| assignment.has_unresolved_operands) {
         diagnostics.push("unresolvedOperands".into());
     }
-    let compilation = if params.options.include_compilation.unwrap_or(false) {
+    // A walk across ports can otherwise resend the same multi-megabyte source
+    // inventory hundreds of times. A changed profile or snapshot forces a full reply.
+    let compilation_key = params
+        .options
+        .include_compilation
+        .unwrap_or(false)
+        .then(|| snap.analysis.trace_compilation_key(position.file_id))
+        .transpose()?;
+    let compilation = if compilation_key.is_some() && compilation_key != params.options.known_compilation {
         let plan = snap.analysis.compilation_plan(position.file_id)?;
-        let (files, complete) = snap.analysis.trace_compilation_files(position.file_id, &plan)?;
+        let inputs = snap.analysis.trace_compilation_files(position.file_id, &plan)?;
         let urls = |files: &[vfs::FileId]| {
             files.iter().map(|&file| to_proto::url(&snap, file)).collect::<anyhow::Result<Vec<_>>>()
         };
@@ -543,13 +592,15 @@ fn trace(
                     })
                 })
                 .collect::<anyhow::Result<_>>()?,
-            files: urls(&files)?,
+            files: urls(&inputs.files)?,
             include_dirs: plan.include_dirs.iter().map(ToString::to_string).collect(),
             top_modules: plan.top_modules.clone(),
             parameter_overrides: plan.parameter_overrides.clone(),
             default_timescale: plan.default_timescale.clone(),
             defines: plan.predefines.clone(),
-            complete,
+            complete: inputs.issues.is_empty(),
+            input_issue_count: inputs.issues.len(),
+            input_issues: inputs.issues.into_iter().take(32).collect(),
         })
     } else {
         None
@@ -566,6 +617,7 @@ fn trace(
         assignments,
         frontier,
         diagnostics,
+        compilation_key,
         compilation,
     }))
 }

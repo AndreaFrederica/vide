@@ -8,6 +8,14 @@ pub(crate) use slang_ffi::*;
 
 #[cxx::bridge(namespace = "slang_sys::syntax")]
 mod slang_ffi {
+    struct RawSyntaxRange {
+        start_buffer_id: u32,
+        start_offset: usize,
+        end_buffer_id: u32,
+        end_offset: usize,
+        valid: bool,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RawTraceSourceBuffer {
         path: String,
@@ -195,7 +203,7 @@ mod slang_ffi {
             expected_syntax_offset: usize,
             has_expected_syntax_offset: bool,
         ) -> SharedPtr<SyntaxTree>;
-        fn syntax_tree_preprocessor_trace(tree: &SyntaxTree) -> RawTrace;
+        fn syntax_tree_preprocessor_trace(tree: &SyntaxTree, emit_tokens: bool) -> RawTrace;
     }
 
     #[namespace = "slang_sys::syntax::node"]
@@ -203,36 +211,12 @@ mod slang_ffi {
         include!("syntax/wrapper.h");
 
         unsafe fn syntax_node_kind(node: *const SyntaxNode) -> u16;
-        unsafe fn syntax_node_range_valid(node: *const SyntaxNode) -> bool;
-        unsafe fn syntax_node_range_start_buffer_id(node: *const SyntaxNode) -> u32;
-        unsafe fn syntax_node_range_start_offset(node: *const SyntaxNode) -> usize;
-        unsafe fn syntax_node_range_end_buffer_id(node: *const SyntaxNode) -> u32;
-        unsafe fn syntax_node_range_end_offset(node: *const SyntaxNode) -> usize;
-        unsafe fn syntax_node_range_with_context_valid(
+        unsafe fn syntax_node_range(node: *const SyntaxNode) -> RawSyntaxRange;
+        unsafe fn syntax_node_range_with_context(
             node: *const SyntaxNode,
             context: *const SyntaxNode,
             owner: &SyntaxTree,
-        ) -> bool;
-        unsafe fn syntax_node_range_with_context_start_buffer_id(
-            node: *const SyntaxNode,
-            context: *const SyntaxNode,
-            owner: &SyntaxTree,
-        ) -> u32;
-        unsafe fn syntax_node_range_with_context_start_offset(
-            node: *const SyntaxNode,
-            context: *const SyntaxNode,
-            owner: &SyntaxTree,
-        ) -> usize;
-        unsafe fn syntax_node_range_with_context_end_buffer_id(
-            node: *const SyntaxNode,
-            context: *const SyntaxNode,
-            owner: &SyntaxTree,
-        ) -> u32;
-        unsafe fn syntax_node_range_with_context_end_offset(
-            node: *const SyntaxNode,
-            context: *const SyntaxNode,
-            owner: &SyntaxTree,
-        ) -> usize;
+        ) -> RawSyntaxRange;
         unsafe fn syntax_node_parent(node: *const SyntaxNode) -> *const SyntaxNode;
         unsafe fn syntax_node_child_count(node: *const SyntaxNode) -> usize;
         unsafe fn syntax_node_list_child_count(node: *mut SyntaxNode) -> usize;
@@ -252,36 +236,12 @@ mod slang_ffi {
         include!("syntax/wrapper.h");
 
         unsafe fn syntax_token_kind(token: *const SyntaxToken) -> u16;
-        unsafe fn syntax_token_range_valid(token: *const SyntaxToken) -> bool;
-        unsafe fn syntax_token_range_start_buffer_id(token: *const SyntaxToken) -> u32;
-        unsafe fn syntax_token_range_start_offset(token: *const SyntaxToken) -> usize;
-        unsafe fn syntax_token_range_end_buffer_id(token: *const SyntaxToken) -> u32;
-        unsafe fn syntax_token_range_end_offset(token: *const SyntaxToken) -> usize;
-        unsafe fn syntax_token_range_with_context_valid(
+        unsafe fn syntax_token_range(token: *const SyntaxToken) -> RawSyntaxRange;
+        unsafe fn syntax_token_range_with_context(
             token: *const SyntaxToken,
             context: *const SyntaxNode,
             owner: &SyntaxTree,
-        ) -> bool;
-        unsafe fn syntax_token_range_with_context_start_buffer_id(
-            token: *const SyntaxToken,
-            context: *const SyntaxNode,
-            owner: &SyntaxTree,
-        ) -> u32;
-        unsafe fn syntax_token_range_with_context_start_offset(
-            token: *const SyntaxToken,
-            context: *const SyntaxNode,
-            owner: &SyntaxTree,
-        ) -> usize;
-        unsafe fn syntax_token_range_with_context_end_buffer_id(
-            token: *const SyntaxToken,
-            context: *const SyntaxNode,
-            owner: &SyntaxTree,
-        ) -> u32;
-        unsafe fn syntax_token_range_with_context_end_offset(
-            token: *const SyntaxToken,
-            context: *const SyntaxNode,
-            owner: &SyntaxTree,
-        ) -> usize;
+        ) -> RawSyntaxRange;
         unsafe fn syntax_token_value_text(token: *const SyntaxToken) -> String;
         unsafe fn syntax_token_raw_text(token: *const SyntaxToken) -> String;
         unsafe fn syntax_token_int_value(token: *const SyntaxToken) -> RawSVInt;

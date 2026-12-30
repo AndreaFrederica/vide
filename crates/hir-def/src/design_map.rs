@@ -203,16 +203,14 @@ fn package_bindings(db: &dyn HirDefDb, package: OwnerId) -> PackageExports {
         match item {
             BodyItem::CheckerOwner(owner) => {
                 let Some(origin) = owner.as_checker(db) else { continue };
-                let name = body.get(origin.value).name.clone();
-                if let Some(name) = name {
-                    exports.insert_type(&name, DefId::from_source(db, origin));
+                if let Some(name) = &db.body(*owner).get(origin.value).name {
+                    exports.insert_type(name, DefId::from_source(db, origin));
                 }
             }
             BodyItem::CovergroupOwner(owner) => {
                 let Some(origin) = owner.as_covergroup(db) else { continue };
-                let name = body.get(origin.value).name.clone();
-                if let Some(name) = name {
-                    exports.insert_type(&name, DefId::from_source(db, origin));
+                if let Some(name) = &db.body(*owner).get(origin.value).name {
+                    exports.insert_type(name, DefId::from_source(db, origin));
                 }
             }
             BodyItem::PropertyId(property_id) => {
@@ -235,9 +233,8 @@ fn package_bindings(db: &dyn HirDefDb, package: OwnerId) -> PackageExports {
             }
             BodyItem::ClockingBlockOwner(owner) => {
                 let Some(origin) = owner.as_clocking_block(db) else { continue };
-                let name = body.get(origin.value).name.clone();
-                if let Some(name) = name {
-                    exports.insert_value(&name, DefId::from_source(db, origin));
+                if let Some(name) = &db.body(*owner).get(origin.value).name {
+                    exports.insert_value(name, DefId::from_source(db, origin));
                 }
             }
             _ => {}
@@ -291,7 +288,7 @@ impl DesignMap {
 #[salsa::tracked(lru = 128, returns(clone))]
 pub fn design_map(db: &dyn HirDefDb) -> Arc<DesignMap> {
     let mut packages = db
-        .files()
+        .indexed_source_files()
         .iter()
         .flat_map(|file_id| {
             db.item_tree(HirFileId::File(*file_id))

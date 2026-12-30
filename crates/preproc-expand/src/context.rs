@@ -94,7 +94,7 @@ pub(crate) fn file_macro_coverage_query(db: &dyn PreprocDb, file_id: FileId) -> 
             }
         };
         let parsed = db.parsed_compilation_unit(model_file);
-        if parsed.preprocessor_trace.is_none() {
+        if parsed.preprocessor_directives().is_none() {
             tracing::warn!(
                 ?file_id,
                 ?model_file,

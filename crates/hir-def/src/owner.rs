@@ -250,6 +250,15 @@ pub(crate) fn owner_kinds_of(node: SyntaxNode<'_>) -> SmallVec<[OwnerKind; 2]> {
     intrinsic.into_iter().collect()
 }
 
+/// A declared for variable is visible from the header through the body.
+/// Assignment-style initializers keep using their enclosing scope.
+pub fn is_for_declaration_scope(node: SyntaxNode<'_>) -> bool {
+    node.kind() == SyntaxKind::FOR_LOOP_STATEMENT
+        && ast::ForLoopStatement::cast(node)
+            .and_then(|stmt| stmt.initializers().children().next())
+            .is_some_and(|init| init.syntax().kind() == SyntaxKind::FOR_VARIABLE_DECLARATION)
+}
+
 fn intrinsic_owner_kind(node: SyntaxNode<'_>) -> Option<OwnerKind> {
     match node.kind() {
         SyntaxKind::MODULE_DECLARATION
@@ -270,6 +279,7 @@ fn intrinsic_owner_kind(node: SyntaxNode<'_>) -> Option<OwnerKind> {
         | SyntaxKind::ALWAYS_COMB_BLOCK
         | SyntaxKind::ALWAYS_FF_BLOCK
         | SyntaxKind::ALWAYS_LATCH_BLOCK => Some(OwnerKind::ProceduralBlock),
+        SyntaxKind::FOR_LOOP_STATEMENT if is_for_declaration_scope(node) => Some(OwnerKind::Block),
         SyntaxKind::SEQUENTIAL_BLOCK_STATEMENT | SyntaxKind::PARALLEL_BLOCK_STATEMENT => {
             Some(OwnerKind::Block)
         }
@@ -688,6 +698,53 @@ endmodule
         let body = db.body_with_source_map(owner);
         assert_eq!(body.decls.len(), 1);
     }
+    #[test]
+    fn out_of_class_constructor_keeps_its_signature_out_of_package_exports() {
+        let db = db_with_root_text(
+            "package tb_pkg;\n\
+             class packet; extern function new(input int data); endclass\n\
+             function packet::new(input int data); endfunction\n\
+             function int sample(input int value); return value; endfunction\n\
+             endpackage\n",
+        );
+        let table = db.owner_table(HirFileId::File(TOP));
+        let mut owners = table.owners_of_kind(crate::owner::OwnerKind::Subroutine);
+        let constructor = db.subroutine(owners.next().unwrap().id);
+        assert!(constructor.has_body);
+        assert_eq!(constructor.ports[0].name.as_deref(), Some("data"));
+        assert!(constructor.name.is_none());
+        let sample = db.subroutine(owners.next().unwrap().id);
+        assert_eq!(sample.name.as_deref(), Some("sample"));
+        let package = package_owner(&db);
+        let exports = db.package_exports(package);
+        assert!(exports.lookup_listing(&"new".into()).is_empty());
+        assert_eq!(exports.lookup_listing(&"sample".into()).len(), 1);
+    }
+
+    fn package_owner(db: &TestDb) -> super::OwnerId {
+        db.owner_table(HirFileId::File(TOP))
+            .owners_of_kind(OwnerKind::Module)
+            .find(|owner| owner.name == "tb_pkg")
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn package_exports_use_the_child_owners_of_covergroups_and_checkers() {
+        let db = db_with_root_text(
+            "package tb_pkg;\n\
+             covergroup activity with function sample(bit data); coverpoint data; endgroup\n\
+             checker valid(input bit data); endchecker\n\
+             endpackage\n",
+        );
+        let exports = db.package_exports(package_owner(&db));
+        for name in ["activity", "valid"] {
+            let entries = exports.lookup_listing(&name.into());
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(entries[0].name(&db).as_deref(), Some(name));
+        }
+    }
+
     #[test]
     fn subroutine_signature_is_owner_keyed() {
         let before = "module m; function void f(); logic x; endfunction endmodule\n";

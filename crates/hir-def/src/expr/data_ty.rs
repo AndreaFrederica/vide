@@ -28,6 +28,7 @@ use crate::{
 pub enum DataTy {
     Builtin(BuiltinDataTyId),
     Named(TypeRef),
+    PackedNamed(TypeRef, Box<[Dimension]>),
     Struct(OwnerRef<StructId>),
     Enum(OwnerRef<EnumId>),
     Unsupported(SyntaxKind),
@@ -180,7 +181,7 @@ impl<Store: LoweringStore> LoweringCtx<Store> {
                 Ok(ty) => DataTy::Builtin(BuiltinDataTyId::new(ty)),
                 Err(kind) => DataTy::Unsupported(kind),
             },
-            NamedType(named_type) => DataTy::Named(self.lower_named_ty(named_type)),
+            NamedType(named_type) => self.lower_named_ty(named_type),
             IntegerType(ty) => DataTy::Builtin(BuiltinDataTyId::new(self.lower_integer_type(ty))),
             ImplicitType(ty) => DataTy::Builtin(BuiltinDataTyId::new(self.lower_implicit_type(ty))),
             EnumType(enum_ty) => self.lower_enum_type(enum_ty),
@@ -215,19 +216,21 @@ impl<Store: LoweringStore> LoweringCtx<Store> {
         }
     }
 
-    fn lower_named_ty(&mut self, ty: ast::NamedType) -> TypeRef {
+    fn lower_named_ty(&mut self, ty: ast::NamedType) -> DataTy {
         let name = ty.name();
         let source = self.source_id(name.syntax());
         let mut segments = SmallVec::new();
         let mut segment_sources = SmallVec::new();
         let mut separator = None;
         let mut recovery = None;
+        let mut packed_ranges = Vec::new();
         self.lower_name_segments(
             name,
             &mut segments,
             &mut segment_sources,
             &mut separator,
             &mut recovery,
+            Some(&mut packed_ranges),
         );
 
         if let Some(kind) = recovery {
@@ -244,13 +247,18 @@ impl<Store: LoweringStore> LoweringCtx<Store> {
             self.report_unsupported(name.syntax(), message);
         }
 
-        TypeRef::new(
+        let reference = TypeRef::new(
             segments,
             segment_sources,
             separator.unwrap_or(TypePathKind::Unqualified),
             source,
             recovery,
-        )
+        );
+        if reference.is_valid() && !packed_ranges.is_empty() {
+            DataTy::PackedNamed(reference, packed_ranges.into_boxed_slice())
+        } else {
+            DataTy::Named(reference)
+        }
     }
 
     fn lower_name_segments(
@@ -260,6 +268,7 @@ impl<Store: LoweringStore> LoweringCtx<Store> {
         segment_sources: &mut SmallVec<[SourceAstId; 2]>,
         separator: &mut Option<TypePathKind>,
         recovery: &mut Option<TypePathRecovery>,
+        mut packed_ranges: Option<&mut Vec<Dimension>>,
     ) {
         let mut set_recovery = |kind| {
             if recovery.is_none() {
@@ -278,9 +287,17 @@ impl<Store: LoweringStore> LoweringCtx<Store> {
                 segment_sources.push(source);
             }
             ast::Name::IdentifierSelectName(name) => {
-                if name.selectors().children().next().is_some() {
-                    set_recovery(TypePathRecovery::Selectors);
-                    return;
+                // Only ranges following the terminal type name are packed
+                // dimensions. Preserve their declaration order for elaboration.
+                for item in name.selectors().children() {
+                    let selector = item.selector().map(|selector| self.lower_selector(selector));
+                    let (Some(ranges), Some(Selector::Range(left, right))) =
+                        (packed_ranges.as_deref_mut(), selector)
+                    else {
+                        set_recovery(TypePathRecovery::Selectors);
+                        return;
+                    };
+                    ranges.push(Dimension::Range(left, right));
                 }
                 let source = self.source_id(name.syntax());
                 let Some(ident) = lower_ident_opt(name.identifier()) else {
@@ -312,6 +329,7 @@ impl<Store: LoweringStore> LoweringCtx<Store> {
                     segment_sources,
                     separator,
                     recovery,
+                    None,
                 );
                 self.lower_name_segments(
                     name.right(),
@@ -319,6 +337,7 @@ impl<Store: LoweringStore> LoweringCtx<Store> {
                     segment_sources,
                     separator,
                     recovery,
+                    packed_ranges,
                 );
             }
             _ => set_recovery(TypePathRecovery::UnsupportedName(name.syntax().kind())),

@@ -46,7 +46,7 @@ pub(crate) fn classify(
             port_access(db, port)
         }
         AccessSite::Port(ast::PortConnection::OrderedPortConnection(conn)) => {
-            port_access(db, ordered_port(db, file_id, conn))
+            ordered_port_access(db, file_id, conn).unwrap_or_else(ReferenceCategory::empty)
         }
         AccessSite::Port(_) => ReferenceCategory::empty(),
         AccessSite::CallArgument(argument) => {
@@ -256,19 +256,80 @@ pub(crate) fn assignment_operator(binary: ast::BinaryExpression<'_>) -> Option<R
     }
 }
 
-fn ordered_port(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimitivePin {
+    Output,
+    Bidirectional,
+    Data,
+    Control,
+}
+
+// The same pin conventions drive reference highlighting and the RTL index.
+// In particular the first two terminals of a pass device are both nets.
+pub(crate) fn primitive_pin(kind: &str, index: usize, count: usize) -> Option<PrimitivePin> {
+    use PrimitivePin::*;
+    if index >= count {
+        return None;
+    }
+    Some(match kind {
+        "and" | "nand" | "or" | "nor" | "xor" | "xnor" if count >= 2 => {
+            if index == 0 {
+                Output
+            } else {
+                Data
+            }
+        }
+        "buf" | "not" if count >= 2 => {
+            if index + 1 == count {
+                Data
+            } else {
+                Output
+            }
+        }
+        "pullup" | "pulldown" if count == 1 => Output,
+        "tran" | "rtran" if count == 2 => Bidirectional,
+        "tranif0" | "tranif1" | "rtranif0" | "rtranif1" if count == 3 => {
+            if index < 2 {
+                Bidirectional
+            } else {
+                Control
+            }
+        }
+        "bufif0" | "bufif1" | "notif0" | "notif1" | "nmos" | "pmos" | "rnmos" | "rpmos"
+            if count == 3 =>
+        {
+            [Output, Data, Control][index]
+        }
+        "cmos" | "rcmos" if count == 4 => [Output, Data, Control, Control][index],
+        _ => return None,
+    })
+}
+
+fn ordered_port_access(
     db: &dyn WorkspaceSymbolIndexDb,
     file_id: FileId,
     conn: ast::OrderedPortConnection<'_>,
-) -> Option<DefId> {
+) -> Option<ReferenceCategory> {
     let instance =
         SyntaxAncestors::start_from(conn.syntax()).find_map(ast::HierarchicalInstance::cast)?;
     let index =
         instance.connections().children().position(|item| item.syntax() == conn.syntax())?;
-    let instantiation = SyntaxAncestors::start_from(instance.syntax())
-        .find_map(ast::HierarchyInstantiation::cast)?;
+    let owner = SyntaxAncestors::start_from(instance.syntax()).find(|&node| {
+        ast::PrimitiveInstantiation::cast(node).is_some()
+            || ast::HierarchyInstantiation::cast(node).is_some()
+    })?;
+    if let Some(primitive) = ast::PrimitiveInstantiation::cast(owner) {
+        let kind = primitive.type_()?.raw_text();
+        let pin = primitive_pin(&kind, index, instance.connections().children().count())?;
+        return Some(match pin {
+            PrimitivePin::Output => ReferenceCategory::WRITE,
+            PrimitivePin::Bidirectional => ReferenceCategory::READ | ReferenceCategory::WRITE,
+            PrimitivePin::Data | PrimitivePin::Control => ReferenceCategory::READ,
+        });
+    }
+    let instantiation = ast::HierarchyInstantiation::cast(owner)?;
     let module = resolve_instantiation_target(db, file_id, instantiation).unique()?;
-    resolve_ordered_port(db, module, index).unique()
+    Some(port_access(db, resolve_ordered_port(db, module, index).unique()))
 }
 
 fn port_access(db: &dyn WorkspaceSymbolIndexDb, port: Option<DefId>) -> ReferenceCategory {

@@ -334,6 +334,14 @@ impl HirDisplay for OwnerRef<DataTy> {
                 Ok(())
             }
             DataTy::Named(named) => fmt_type_ref(named, f),
+            DataTy::PackedNamed(named, dimensions) => {
+                fmt_type_ref(named, f)?;
+                f.write_str(" ")?;
+                for dimension in dimensions {
+                    OwnerRef::new(self.cont_id, *dimension).hir_fmt(f)?;
+                }
+                Ok(())
+            }
             DataTy::Enum(_) => f.write_str("enum"),
             DataTy::Unsupported(kind) => {
                 write!(f.f, "<unsupported {kind:?}>")?;

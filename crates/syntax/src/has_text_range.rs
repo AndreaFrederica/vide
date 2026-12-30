@@ -22,13 +22,6 @@ impl SourceRangeExt for SourceRange {
     }
 }
 
-fn root_node(mut node: SyntaxNode<'_>) -> SyntaxNode<'_> {
-    while let Some(parent) = node.parent() {
-        node = parent;
-    }
-    node
-}
-
 pub trait HasTextRange {
     /// Returns the token's or node's range in the file's display coordinates.
     ///
@@ -58,7 +51,7 @@ pub trait HasTextRangeIn<'a> {
 impl HasTextRange for SyntaxNode<'_> {
     #[inline]
     fn text_range(&self) -> Option<TextRange> {
-        let root = root_node(*self);
+        let root = self.tree_root();
         self.range_with_context(root).or_else(|| self.range())?.to_text_range_in_root(root)
     }
 }
@@ -73,7 +66,7 @@ impl<'a> HasTextRangeIn<'a> for SyntaxToken<'a> {
 impl HasTextRange for LocatedSyntaxToken<'_> {
     #[inline]
     fn text_range(&self) -> Option<TextRange> {
-        let root = root_node(self.parent);
+        let root = self.parent.tree_root();
         self.range().or_else(|| self.tok.range())?.to_text_range_in_root(root)
     }
 }

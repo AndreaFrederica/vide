@@ -72,8 +72,15 @@ pub(crate) fn is_typed_value(db: &dyn TyDb, ty: &Ty) -> bool {
 }
 
 pub(crate) fn packed_bit_width(db: &dyn TyDb, ty: &Ty) -> Option<u64> {
+    packed_bit_width_using(ty, |owner, expr| eval_const_i128(db, &owner, expr))
+}
+
+pub(crate) fn packed_bit_width_using(
+    ty: &Ty,
+    mut bound: impl FnMut(OwnerId, ExprId) -> Option<i128>,
+) -> Option<u64> {
     match ty {
-        Ty::Alias { target, .. } => packed_bit_width(db, target),
+        Ty::Alias { target, .. } => packed_bit_width_using(target, bound),
         Ty::Builtin(BuiltinTy::Data { id, container }) => match id.get() {
             BuiltinDataTy::String
             | BuiltinDataTy::Real(_)
@@ -91,11 +98,11 @@ pub(crate) fn packed_bit_width(db: &dyn TyDb, ty: &Ty) -> Option<u64> {
                     let dim = (*dim)?;
                     let width = match dim {
                         Dimension::Range(left, right) => {
-                            let left = eval_const_i128(db, container, left)?;
-                            let right = eval_const_i128(db, container, right)?;
-                            i128::abs(left - right).checked_add(1)?
+                            let left = bound(*container, left)?;
+                            let right = bound(*container, right)?;
+                            left.checked_sub(right)?.checked_abs()?.checked_add(1)?
                         }
-                        Dimension::Size(size) => eval_const_i128(db, container, size)?,
+                        Dimension::Size(size) => bound(*container, size)?,
                         Dimension::Queue(_)
                         | Dimension::Assoc(_)
                         | Dimension::Wildcard

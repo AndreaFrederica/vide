@@ -80,7 +80,14 @@ pub(crate) fn lower_subroutine_prototype(
     ast_ids: &AstIdMap,
     tree: &SyntaxTree,
 ) -> Option<Subroutine> {
-    let name = lower_name(prototype.name())?;
+    // An out-of-class constructor has a body and ports, but `packet::new`
+    // does not introduce a free function called `new` in its package.
+    let name = match prototype.name().as_scoped_name() {
+        Some(scoped) if scoped.right().syntax().kind() == syntax::SyntaxKind::CONSTRUCTOR_NAME => {
+            None
+        }
+        _ => Some(lower_name(prototype.name())?),
+    };
 
     let mut ports = SmallVec::<[SubroutinePort; 4]>::new();
     if let Some(port_list) = prototype.port_list() {
@@ -114,10 +121,13 @@ pub(crate) fn lower_subroutine_prototype(
         SubroutineKind::Function { return_ty: Some(ret_ty) }
     };
 
-    Some(Subroutine { name: Some(name), kind, ports, has_body })
+    Some(Subroutine { name, kind, ports, has_body })
 }
 
 fn lower_name(name: ast::Name) -> Option<Ident> {
+    if name.syntax().kind() == syntax::SyntaxKind::CONSTRUCTOR_NAME {
+        return lower_ident_opt(name.as_keyword_name()?.keyword());
+    }
     if let Some(id) = name.as_identifier_name().and_then(|n| n.identifier()) {
         return lower_ident_opt(Some(id));
     }
